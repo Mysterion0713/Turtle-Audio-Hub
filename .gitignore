@@ -1,0 +1,25 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# PyInstaller build outputs & release archives
+build/
+dist/
+*.spec
+TurtleAudioHub.exe
+TurtleAudioHub_Portable.zip
+
+# WebView2 cache safeguard
+EBWebView/
+
+# Logs and temporary files
+*.log
+*.tmp
+logs/
+temp/
