@@ -1,4 +1,4 @@
-"""Dynamic Windows system tray icon and low-battery toast notifications."""
+"""Dynamic Windows system tray icon and native Shell_NotifyIcon battery notifications."""
 
 from __future__ import annotations
 
@@ -8,12 +8,6 @@ from typing import Callable, Optional
 
 from PIL import Image, ImageDraw, ImageFont
 import pystray
-
-try:
-    from winotify import Notification, audio as winotify_audio
-except ImportError:
-    Notification = None  # type: ignore[assignment]
-    winotify_audio = None  # type: ignore[assignment]
 
 APP_TITLE = "Turtle Audio Hub (TAH)"
 
@@ -145,10 +139,10 @@ class BatteryNotifier:
         self,
         battery: Optional[int],
         online: bool,
-        fallback_notify: Optional[Callable[[str, str], None]] = None,
-    ) -> None:
+        notify_callback: Optional[Callable[[str, str], None]] = None,
+    ) -> Optional[tuple[str, str]]:
         if not online or battery is None:
-            return
+            return None
 
         title: Optional[str] = None
         message: Optional[str] = None
@@ -175,38 +169,13 @@ class BatteryNotifier:
                     message = f"Заряд Stealth 600 Gen 2 становить {battery}%."
 
         if title and message:
-            threading.Thread(
-                target=self._dispatch_toast,
-                args=(title, message, fallback_notify),
-                daemon=True,
-            ).start()
-
-    @staticmethod
-    def _dispatch_toast(
-        title: str,
-        message: str,
-        fallback_notify: Optional[Callable[[str, str], None]],
-    ) -> None:
-        if Notification is not None:
-            try:
-                toast = Notification(
-                    app_id=APP_TITLE,
-                    title=title,
-                    msg=message,
-                    duration="short",
-                )
-                if winotify_audio is not None:
-                    toast.set_audio(winotify_audio.Default, loop=False)
-                toast.show()
-                return
-            except Exception:
-                pass
-
-        if fallback_notify is not None:
-            try:
-                fallback_notify(title, message)
-            except Exception:
-                pass
+            if notify_callback is not None:
+                try:
+                    notify_callback(title, message)
+                except Exception:
+                    pass
+            return (title, message)
+        return None
 
 
 class TrayManager:
@@ -265,12 +234,18 @@ class TrayManager:
         self._notifier.evaluate(
             battery=battery,
             online=online,
-            fallback_notify=self._fallback_notify,
+            notify_callback=self.notify,
         )
 
-    def _fallback_notify(self, title: str, message: str) -> None:
-        if not self._stopped:
+    def notify(self, title: str, message: str) -> bool:
+        """Display a native Windows notification via Win32 Shell_NotifyIcon (no child processes)."""
+        if self._stopped:
+            return False
+        try:
             self.icon.notify(message, title)
+            return True
+        except Exception:
+            return False
 
     def _handle_toggle(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
         self._on_toggle_window()

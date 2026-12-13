@@ -464,6 +464,10 @@ class AppController:
                 if getattr(icon, "icon", None) is not None:
                     px = icon.icon.getpixel((10, 10))
                     result["tray_badge_rgba"] = list(px)
+                result["tray_notify_ok"] = bool(
+                    self.tray.notify(APP_TITLE, "Перевірка нативного сповіщення трею")
+                )
+                time.sleep(0.2)
 
             # Verify close-to-tray (X button) hides window without exiting, then restore shows it.
             if hwnd:

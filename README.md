@@ -16,7 +16,7 @@
   - 🟡 Жовта (`21–50%`)
   - 🔴 Червона (`<= 20%`)
   - ⚪ Сіра (`--` при вимкненій гарнітурі або відсутності донгла)
-- **Розумні сповіщення Windows** при зниженні заряду до `<= 20%` та `<= 10%` (спрацьовують одноразово й скидаються лише після підзарядки вище порогу).
+- **Нативні сповіщення Windows (`Shell_NotifyIcon` через `pystray`)** при зниженні заряду до `<= 20%` та `<= 10%` — без запуску `powershell.exe` чи сторонніх дочірніх процесів (спрацьовують одноразово й скидаються лише після підзарядки вище порогу).
 - **Керування аудіопараметрами гарнітури «по повітрю»**:
   - **Mic Monitor / Sidetone (`0–31`)** — рівень самопрослуховування мікрофона.
   - **Гучність сигналів / Tones (`0–15`)** — гучність звукових підказок гарнітури.
@@ -57,8 +57,8 @@
 
 ### Встановлення та запуск
 
-#### Варіант 1: Портативна версія (`.exe`)
-Завантажте `TurtleAudioHub_Portable.zip` зі сторінки **Releases**, розпакуйте в зручну папку та запустіть `TurtleAudioHub.exe`.
+#### Варіант 1: Портативна версія (`--onedir`)
+Завантажте `TurtleAudioHub_Portable.zip` зі сторінки **Releases**, розпакуйте папку `TurtleAudioHub` у зручне місце (поруч із `TurtleAudioHub.exe` лежить папка `_internal/` із залежностями — без щоразового розпакування у `%TEMP%`) та запустіть `TurtleAudioHub.exe`.
 
 #### Варіант 2: Запуск із вихідного коду
 ```powershell
@@ -72,7 +72,7 @@ python main.py
 python -m unittest discover -s tests -v
 ```
 ```powershell
-python -m PyInstaller --noconfirm --clean --onefile --noconsole --name TurtleAudioHub --icon "ui\app.ico" --add-data "ui;ui" --hidden-import hid --collect-binaries hid --hidden-import clr --collect-all pythonnet --collect-all clr_loader --hidden-import pystray._win32 --hidden-import winotify main.py
+python -m PyInstaller --noconfirm --clean --onedir --noconsole --name TurtleAudioHub --icon "ui\app.ico" --add-data "ui;ui" --hidden-import hid --collect-binaries hid --hidden-import clr --collect-all pythonnet --collect-all clr_loader --hidden-import pystray._win32 main.py
 ```
 
 ---
@@ -85,7 +85,7 @@ python -m PyInstaller --noconfirm --clean --onefile --noconsole --name TurtleAud
 - **Real-time Battery Level (`0–100%`)** with automatic 60-second background polling and manual refresh.
 - **Dynamic System Tray Battery Icon** rendered with Pillow (64x64):
   - 🟢 Green (`> 50%`), 🟡 Yellow (`21–50%`), 🔴 Red (`<= 20%`), ⚪ Gray (`--` when Offline).
-- **Low-Battery Windows Toast Notifications** at `<= 20%` and `<= 10%` (one-shot hysteresis; resets only when charged above threshold).
+- **Native Windows Low-Battery Notifications (`pystray` / Win32 `Shell_NotifyIcon`)** at `<= 20%` and `<= 10%` without spawning `powershell.exe` or child processes (one-shot hysteresis; resets only when charged above threshold).
 - **Over-the-Air Headset Controls** (200 ms slider debounce):
   - **Mic Monitor / Sidetone (`0–31`)**
   - **Tones / Prompts Volume (`0–15`)**
@@ -99,6 +99,9 @@ python -m PyInstaller --noconfirm --clean --onefile --noconsole --name TurtleAud
 - `PID 0x004C` — Xbox / GIP Wireless Transmitter (`recipient = 0x80` headset, `0x00` dongle)
 - `PID 0x004B` — USB / PC Wireless Transmitter (`recipient = 0x80` headset, `0x00` dongle)
 - `PID 0x0049` — Headset via direct USB-C cable (`recipient = 0x00`)
+
+### Portable Release (`--onedir`)
+Download `TurtleAudioHub_Portable.zip` from **Releases**, extract the `TurtleAudioHub/` directory (keeps `TurtleAudioHub.exe` alongside `_internal/` with no `%TEMP%` self-extraction), and run `TurtleAudioHub.exe`.
 
 ### Running from Source
 1. Install dependencies (uses **`hidapi`**, not `hid`, so native `hidapi` binaries are bundled cleanly):
@@ -116,7 +119,7 @@ python -m PyInstaller --noconfirm --clean --onefile --noconsole --name TurtleAud
 python -m unittest discover -s tests -v
 ```
 ```powershell
-python -m PyInstaller --noconfirm --clean --onefile --noconsole --name TurtleAudioHub --icon "ui\app.ico" --add-data "ui;ui" --hidden-import hid --collect-binaries hid --hidden-import clr --collect-all pythonnet --collect-all clr_loader --hidden-import pystray._win32 --hidden-import winotify main.py
+python -m PyInstaller --noconfirm --clean --onedir --noconsole --name TurtleAudioHub --icon "ui\app.ico" --add-data "ui;ui" --hidden-import hid --collect-binaries hid --hidden-import clr --collect-all pythonnet --collect-all clr_loader --hidden-import pystray._win32 main.py
 ```
 
 ### License
