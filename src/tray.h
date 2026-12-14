@@ -58,11 +58,14 @@ public:
     void show_context_menu(HWND owner_hwnd, const HeadsetState& state, bool window_visible);
 
     bool is_initialized() const { return added_; }
+    DWORD last_notify_error() const { return last_notify_error_; }
 
 private:
     HWND owner_hwnd_ = nullptr;
     HICON current_icon_ = nullptr;
     bool added_ = false;
+    bool has_shown_balloon_ = false;
+    DWORD last_notify_error_ = 0;
     bool has_last_visual_ = false;
     bool last_online_ = false;
     int last_battery_ = -1;

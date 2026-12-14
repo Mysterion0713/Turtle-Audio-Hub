@@ -13,10 +13,10 @@ namespace tah {
 namespace {
 
 constexpr int kSampleRates[2] = {48000, 16000};
-constexpr int kChunkDurationMs = 100;
 constexpr int kBufferCount = 4;
 constexpr double kStallTimeoutSec = 2.5;
 constexpr double kReconnectWaitSec = 4.0;
+constexpr double kAlertBannerDurationSec = 20.0;
 
 constexpr UINT kDrvQueryDeviceInterface = 0x080C;
 constexpr UINT kDrvQueryDeviceInterfaceSize = 0x080D;
@@ -38,14 +38,30 @@ PcmAnalysis analyze_pcm16_samples(const int16_t* samples, size_t count) {
 
     double sum_sq = 0.0;
     size_t clipped = 0;
+    size_t pos_run = 0;
+    size_t neg_run = 0;
+    size_t max_run = 0;
+
     constexpr int32_t kPos = kClipSampleThreshold;
     constexpr int32_t kNeg = -kClipSampleThreshold;
 
     for (size_t i = 0; i < count; ++i) {
         int32_t s = samples[i];
         sum_sq += static_cast<double>(s) * static_cast<double>(s);
-        if (s >= kPos || s <= kNeg) {
+
+        if (s >= kPos) {
             ++clipped;
+            ++pos_run;
+            neg_run = 0;
+            if (pos_run > max_run) max_run = pos_run;
+        } else if (s <= kNeg) {
+            ++clipped;
+            ++neg_run;
+            pos_run = 0;
+            if (neg_run > max_run) max_run = neg_run;
+        } else {
+            pos_run = 0;
+            neg_run = 0;
         }
     }
 
@@ -57,8 +73,11 @@ PcmAnalysis analyze_pcm16_samples(const int16_t* samples, size_t count) {
     }
 
     out.clip_ratio = static_cast<double>(clipped) / static_cast<double>(count);
+    out.max_plateau_run = max_run;
+    out.has_plateau = (max_run >= kClipPlateauMinRun);
     out.is_clipping =
-        (out.rms_dbfs > kRmsThresholdDbfs) && (out.clip_ratio >= kClipRatioThreshold);
+        (out.rms_dbfs > kRmsThresholdDbfs) &&
+        ((out.clip_ratio >= kClipRatioThreshold) || out.has_plateau);
     return out;
 }
 
@@ -111,21 +130,29 @@ std::optional<std::pair<UINT, std::wstring>> find_headset_mic_device() {
     return std::nullopt;
 }
 
-ClippingTracker::ClippingTracker(double required_duration_sec, double cooldown_sec)
-    : required_duration_sec_(required_duration_sec), cooldown_sec_(cooldown_sec) {}
+ClippingTracker::ClippingTracker(size_t window_frames, size_t trigger_frames, double cooldown_sec)
+    : window_frames_(std::max<size_t>(1, window_frames)),
+      trigger_frames_(std::max<size_t>(1, trigger_frames)),
+      cooldown_sec_(cooldown_sec) {}
 
 void ClippingTracker::reset() {
-    continuous_sec_ = 0.0;
+    window_.clear();
+    clipped_in_window_ = 0;
 }
 
-bool ClippingTracker::update(bool is_clipping, double chunk_duration_sec, double now_sec) {
-    if (!is_clipping) {
-        continuous_sec_ = 0.0;
-        return false;
+bool ClippingTracker::update(bool is_clipping, double now_sec) {
+    window_.push_back(is_clipping);
+    if (is_clipping) {
+        ++clipped_in_window_;
+    }
+    while (window_.size() > window_frames_) {
+        if (window_.front()) {
+            --clipped_in_window_;
+        }
+        window_.pop_front();
     }
 
-    continuous_sec_ += std::max(0.0, chunk_duration_sec);
-    if (continuous_sec_ < required_duration_sec_) {
+    if (clipped_in_window_ < trigger_frames_) {
         return false;
     }
 
@@ -135,7 +162,7 @@ bool ClippingTracker::update(bool is_clipping, double chunk_duration_sec, double
 
     has_last_alert_ = true;
     last_alert_sec_ = now_sec;
-    continuous_sec_ = 0.0;
+    reset();
     return true;
 }
 
@@ -208,6 +235,9 @@ MicMonitorStatus MicClippingMonitor::set_enabled(bool enabled) {
     enabled_ = enabled;
     if (!enabled_) {
         tracker_.reset();
+        alert_banner_until_sec_ = 0.0;
+        last_rms_dbfs_ = -120.0;
+        last_clip_ratio_ = 0.0;
     }
     LeaveCriticalSection(&lock_);
     SetEvent(wake_event_);
@@ -223,6 +253,9 @@ void MicClippingMonitor::set_headset_online(bool online) {
         changed = true;
         if (!online) {
             tracker_.reset();
+            alert_banner_until_sec_ = 0.0;
+            last_rms_dbfs_ = -120.0;
+            last_clip_ratio_ = 0.0;
         }
     }
     LeaveCriticalSection(&lock_);
@@ -240,6 +273,7 @@ void MicClippingMonitor::pause_for_reset(double seconds, DWORD wait_closed_ms) {
         pause_until_sec_ = target;
     }
     tracker_.reset();
+    alert_banner_until_sec_ = 0.0;
     LeaveCriticalSection(&lock_);
     SetEvent(wake_event_);
     set_state(MicMonitorState::Reconnecting);
@@ -248,8 +282,15 @@ void MicClippingMonitor::pause_for_reset(double seconds, DWORD wait_closed_ms) {
     }
 }
 
+void MicClippingMonitor::clear_alert_banner() {
+    EnterCriticalSection(&lock_);
+    alert_banner_until_sec_ = 0.0;
+    LeaveCriticalSection(&lock_);
+}
+
 MicMonitorStatus MicClippingMonitor::get_status() {
     MicMonitorStatus st;
+    double now = monotonic_sec();
     EnterCriticalSection(&lock_);
     st.enabled = enabled_;
     st.state = state_;
@@ -259,6 +300,8 @@ MicMonitorStatus MicClippingMonitor::get_status() {
     st.last_clip_at = last_clip_at_;
     st.last_rms_dbfs = std::round(last_rms_dbfs_ * 10.0) / 10.0;
     st.last_clip_ratio_pct = std::round(last_clip_ratio_ * 10000.0) / 100.0;
+    st.recent_clipped_frames = tracker_.clipped_count_in_window();
+    st.clip_alert_active = enabled_ && (now < alert_banner_until_sec_);
     LeaveCriticalSection(&lock_);
     return st;
 }
@@ -421,9 +464,8 @@ bool MicClippingMonitor::capture_session(UINT dev_id, const std::wstring& dev_na
         return true;
     }
 
-    int samples_per_chunk = std::max(160, (opened_rate * kChunkDurationMs) / 1000);
+    int samples_per_chunk = std::max(320, (opened_rate * kChunkDurationMs) / 1000);
     DWORD chunk_bytes = static_cast<DWORD>(samples_per_chunk * 2);
-    double chunk_sec = static_cast<double>(samples_per_chunk) / static_cast<double>(opened_rate);
 
     std::vector<std::vector<int16_t>> buffers(kBufferCount);
     std::vector<WAVEHDR> headers(kBufferCount);
@@ -462,7 +504,7 @@ bool MicClippingMonitor::capture_session(UINT dev_id, const std::wstring& dev_na
         HANDLE wait_handles[3] = {h_wave_event, stop_event_, wake_event_};
 
         while (WaitForSingleObject(stop_event_, 0) != WAIT_OBJECT_0 && should_capture()) {
-            DWORD wait_res = WaitForMultipleObjects(3, wait_handles, FALSE, 350);
+            DWORD wait_res = WaitForMultipleObjects(3, wait_handles, FALSE, 450);
             if (WaitForSingleObject(stop_event_, 0) == WAIT_OBJECT_0 || !should_capture()) {
                 break;
             }
@@ -481,15 +523,15 @@ bool MicClippingMonitor::capture_session(UINT dev_id, const std::wstring& dev_na
                     size_t sample_count = recorded / 2;
                     if (sample_count > 0) {
                         PcmAnalysis a = analyze_pcm16_samples(buffers[i].data(), sample_count);
-                        double actual_sec =
-                            static_cast<double>(sample_count) / static_cast<double>(opened_rate);
                         bool fire_alert = false;
 
                         EnterCriticalSection(&lock_);
                         last_rms_dbfs_ = a.rms_dbfs;
                         last_clip_ratio_ = a.clip_ratio;
-                        fire_alert = tracker_.update(
-                            a.is_clipping, actual_sec > 0.0 ? actual_sec : chunk_sec, monotonic_sec());
+                        fire_alert = tracker_.update(a.is_clipping, monotonic_sec());
+                        if (fire_alert) {
+                            alert_banner_until_sec_ = monotonic_sec() + kAlertBannerDurationSec;
+                        }
                         LeaveCriticalSection(&lock_);
 
                         if (fire_alert) {

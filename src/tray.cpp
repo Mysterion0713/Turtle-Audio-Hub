@@ -319,8 +319,23 @@ void TrayController::update_state(const HeadsetState& state) {
 bool TrayController::show_notification(
     const std::wstring& title, const std::wstring& message, bool warning) {
     if (!added_ || !owner_hwnd_) {
+        last_notify_error_ = ERROR_INVALID_HANDLE;
         return false;
     }
+
+    // Clear any previously cached balloon first so Windows 10/11 always displays
+    // repeated alerts cleanly even when the message text is identical.
+    if (has_shown_balloon_) {
+        NOTIFYICONDATAW clear_nid = {};
+        clear_nid.cbSize = sizeof(clear_nid);
+        clear_nid.hWnd = owner_hwnd_;
+        clear_nid.uID = kTrayIconId;
+        clear_nid.uFlags = NIF_INFO;
+        clear_nid.szInfo[0] = L'\0';
+        clear_nid.szInfoTitle[0] = L'\0';
+        Shell_NotifyIconW(NIM_MODIFY, &clear_nid);
+    }
+
     NOTIFYICONDATAW nid = {};
     nid.cbSize = sizeof(nid);
     nid.hWnd = owner_hwnd_;
@@ -329,7 +344,14 @@ bool TrayController::show_notification(
     nid.dwInfoFlags = warning ? NIIF_WARNING : NIIF_INFO;
     copy_wstr_trunc(nid.szInfoTitle, sizeof(nid.szInfoTitle) / sizeof(nid.szInfoTitle[0]), title);
     copy_wstr_trunc(nid.szInfo, sizeof(nid.szInfo) / sizeof(nid.szInfo[0]), message);
-    return Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
+
+    SetLastError(0);
+    BOOL ok = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    last_notify_error_ = ok ? 0 : GetLastError();
+    if (ok) {
+        has_shown_balloon_ = true;
+    }
+    return ok != FALSE;
 }
 
 void TrayController::show_context_menu(

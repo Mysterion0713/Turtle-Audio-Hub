@@ -14,8 +14,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,10 +32,13 @@ constexpr UINT kWmMicClippingAlert = WM_APP + 12;
 constexpr UINT kWmActionCompleted = WM_APP + 13;
 constexpr UINT kWmShowWindowReq = WM_APP + 14;
 constexpr UINT kWmSelfTestDone = WM_APP + 15;
+constexpr UINT kWmSelfTestNotify = WM_APP + 16;
 
 constexpr UINT_PTR kTimerDebounceMic = 101;
 constexpr UINT_PTR kTimerDebounceTones = 102;
+constexpr UINT_PTR kTimerMicTelemetry = 103;
 constexpr DWORD kDebounceMs = 200;
+constexpr DWORD kMicTelemetryMs = 400;
 constexpr ULONGLONG kTrayClickDebounceMs = 180;
 
 constexpr DWORD kPollIntervalOnlineMs = 60000;
@@ -126,6 +131,53 @@ void attach_hover_subclass(HWND ctrl, UINT_PTR uid, HoverSubclassState** out_ptr
         *out_ptr = st;
     }
     SetWindowSubclass(ctrl, &hover_ctrl_subclass_proc, uid, reinterpret_cast<DWORD_PTR>(st));
+}
+
+std::wstring format_short_mic_name(const std::wstring& raw_name) {
+    std::wstring low = raw_name;
+    for (wchar_t& ch : low) {
+        ch = static_cast<wchar_t>(towlower(ch));
+    }
+    if (low.find(L"stealth 600x") != std::wstring::npos) {
+        return L"Stealth 600X";
+    }
+    if (low.find(L"stealth 600") != std::wstring::npos) {
+        return L"Stealth 600";
+    }
+    if (low.find(L"turtle beach") != std::wstring::npos) {
+        return L"Turtle Beach";
+    }
+    std::wstring trimmed = raw_name;
+    while (!trimmed.empty() && (trimmed.back() == L' ' || trimmed.back() == L'(' || trimmed.back() == L')')) {
+        trimmed.pop_back();
+    }
+    if (trimmed.size() > 16) {
+        trimmed.resize(16);
+    }
+    return trimmed.empty() ? L"Mic" : trimmed;
+}
+
+std::wstring format_mic_telemetry_line(const tah::MicMonitorStatus& st) {
+    if (st.clip_alert_active) {
+        return L"КЛІПІНГ! Перезапустіть донгл";
+    }
+    if (st.state == tah::MicMonitorState::Monitoring) {
+        std::wstring dev_short = format_short_mic_name(st.device_name);
+        int rms_int = static_cast<int>(std::lround(std::max(-99.0, std::min(0.0, st.last_rms_dbfs))));
+        wchar_t buf[128] = {};
+        swprintf(
+            buf,
+            sizeof(buf) / sizeof(buf[0]),
+            L"Активний (%ls) • %d dBFS | clip %.1f%%",
+            dev_short.c_str(),
+            rms_int,
+            st.last_clip_ratio_pct);
+        return buf;
+    }
+    if (st.state == tah::MicMonitorState::PausedOffline) {
+        return L"Пауза (Offline)";
+    }
+    return st.state_label;
 }
 
 std::wstring get_current_desktop_tag() {
@@ -276,6 +328,7 @@ public:
         tray_.init(hwnd_);
         ShowWindow(hwnd_, SW_SHOW);
         UpdateWindow(hwnd_);
+        SetTimer(hwnd_, kTimerMicTelemetry, kMicTelemetryMs, nullptr);
 
         mic_monitor_->start();
         poller_thread_ = CreateThread(nullptr, 0, &TahLightApp::poller_thread_proc, this, 0, nullptr);
@@ -485,13 +538,32 @@ private:
         }
         SetForegroundWindow(hwnd_);
         tah::apply_dark_window_frame(hwnd_);
+        SetTimer(hwnd_, kTimerMicTelemetry, kMicTelemetryMs, nullptr);
+        refresh_mic_telemetry(true);
         repaint_window();
     }
 
     void hide_window() {
         if (!hwnd_ || quitting_.load()) return;
+        KillTimer(hwnd_, kTimerMicTelemetry);
         ShowWindow(hwnd_, SW_HIDE);
         EmptyWorkingSet(GetCurrentProcess());
+    }
+
+    void refresh_mic_telemetry(bool suppress_invalidate = false) {
+        if (!mic_monitor_) return;
+        auto st = mic_monitor_->get_status();
+        std::wstring line = format_mic_telemetry_line(st);
+        bool changed = (clip_state_ != st.state) ||
+                       (clip_alert_active_ != st.clip_alert_active) ||
+                       (clip_status_label_ != line);
+        clip_state_ = st.state;
+        clip_alert_active_ = st.clip_alert_active;
+        clip_status_label_ = std::move(line);
+        if (changed && !suppress_invalidate && hwnd_ && IsWindowVisible(hwnd_)) {
+            RECT rc = {sx(22), sx(380), sx(314), sx(402)};
+            InvalidateRect(hwnd_, &rc, FALSE);
+        }
     }
 
     void toggle_window() {
@@ -670,15 +742,20 @@ private:
             font_ui_bold_,
             tah::theme::kTextPrimary,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        COLORREF clip_col = (clip_state_ == tah::MicMonitorState::Monitoring)
-            ? tah::theme::kAccent
-            : tah::theme::kTextMuted;
+        COLORREF clip_col = tah::theme::kTextMuted;
+        HFONT clip_font = font_small_;
+        if (clip_alert_active_) {
+            clip_col = tah::theme::kBatCrit;
+            clip_font = font_ui_bold_;
+        } else if (clip_state_ == tah::MicMonitorState::Monitoring) {
+            clip_col = tah::theme::kAccent;
+        }
         canvas.draw_text(
             clip_status_label_,
-            {sx(26), sx(383), sx(306), sx(398)},
-            font_small_,
+            {sx(26), sx(383), sx(312), sx(400)},
+            clip_font,
             clip_col,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         COLORREF notice_col = tah::theme::kTextMuted;
         if (notice_kind_ == NoticeKind::Success) notice_col = tah::theme::kBatGood;
@@ -714,9 +791,8 @@ private:
         tah::save_config(cfg_, ini_path_);
         auto st = mic_monitor_->set_enabled(cfg_.clipping_detector_enabled);
         clip_state_ = st.state;
-        clip_status_label_ = (st.state == tah::MicMonitorState::PausedOffline)
-            ? L"Пауза (Offline)"
-            : st.state_label;
+        clip_alert_active_ = st.clip_alert_active;
+        clip_status_label_ = format_mic_telemetry_line(st);
         InvalidateRect(sw_clip_, nullptr, FALSE);
         repaint_window();
     }
@@ -786,6 +862,10 @@ private:
         if (usb_action_busy_.exchange(true)) {
             set_notice(L"Операція з USB вже виконується. Зачекайте кілька секунд.", NoticeKind::Warn);
             return;
+        }
+        clip_alert_active_ = false;
+        if (mic_monitor_) {
+            mic_monitor_->clear_alert_banner();
         }
         EnableWindow(btn_restart_dongle_, FALSE);
         EnableWindow(btn_usb_fix_, FALSE);
@@ -961,11 +1041,11 @@ private:
         auto parent_usb = tah::find_parent_dongle_instance_id();
         auto gip_diag = tah::AirohaGipUnlocker::instance().get_diagnostics();
 
-        // Exercise waveIn mic monitor start -> active -> pause offline -> restore.
+        // Exercise waveIn mic monitor start -> active (capture >=2 200ms frames) -> pause offline -> restore.
         bool orig_clip_enabled = app->cfg_.clipping_detector_enabled;
         app->mic_monitor_->set_enabled(true);
         app->mic_monitor_->set_headset_online(true);
-        Sleep(450);
+        Sleep(650);
         auto mic_active_st = app->mic_monitor_->get_status();
 
         app->mic_monitor_->set_headset_online(false);
@@ -973,6 +1053,10 @@ private:
         auto mic_paused_st = app->mic_monitor_->get_status();
         app->mic_monitor_->set_enabled(orig_clip_enabled);
         app->mic_monitor_->set_headset_online(st.status == tah::HeadsetStatus::Online);
+
+        // Verify native Windows Shell_NotifyIconW NIF_INFO balloon notification returns TRUE (err=0).
+        bool tray_notify_ok = (SendMessageW(app->hwnd_, kWmSelfTestNotify, 0, 0) != 0);
+        DWORD tray_notify_err = app->tray_.last_notify_error();
 
         // Verify close-to-tray hides window without exiting.
         bool vis_initial = IsWindowVisible(app->hwnd_) != FALSE;
@@ -1036,8 +1120,12 @@ private:
             "  \"mic_test_active_state\": \"%s\",\n"
             "  \"mic_test_device\": \"%s\",\n"
             "  \"mic_test_sample_rate\": %d,\n"
+            "  \"mic_test_rms_dbfs\": %.1f,\n"
+            "  \"mic_test_clip_ratio_pct\": %.2f,\n"
             "  \"mic_test_paused_state\": \"%s\",\n"
             "  \"tray_initialized\": %s,\n"
+            "  \"tray_notify_ok\": %s,\n"
+            "  \"tray_notify_error\": %lu,\n"
             "  \"window_visible_initial\": %s,\n"
             "  \"window_hidden_on_close\": %s,\n"
             "  \"tray_single_click_opens\": %s,\n"
@@ -1062,8 +1150,12 @@ private:
             json_escape(tah::wide_to_utf8(mic_active_st.state_label)).c_str(),
             json_escape(tah::wide_to_utf8(mic_active_st.device_name)).c_str(),
             mic_active_st.sample_rate,
+            mic_active_st.last_rms_dbfs,
+            mic_active_st.last_clip_ratio_pct,
             json_escape(tah::wide_to_utf8(mic_paused_st.state_label)).c_str(),
             app->tray_.is_initialized() ? "true" : "false",
+            tray_notify_ok ? "true" : "false",
+            static_cast<unsigned long>(tray_notify_err),
             vis_initial ? "true" : "false",
             hidden_on_close ? "true" : "false",
             tray_single_click_opens ? "true" : "false",
@@ -1087,7 +1179,7 @@ private:
             CloseHandle(hf);
         }
 
-        bool all_ui_ok = tray_single_click_opens && tray_single_click_hides &&
+        bool all_ui_ok = tray_notify_ok && tray_single_click_opens && tray_single_click_hides &&
                          hidden_on_close && restored_ok;
         app->self_test_exit_code_.store(all_ui_ok ? 0 : 2);
         PostMessageW(app->hwnd_, kWmSelfTestDone, 0, 0);
@@ -1265,6 +1357,14 @@ private:
                 DestroyWindow(hwnd_);
                 return 0;
 
+            case kWmSelfTestNotify: {
+                bool ok = tray_.show_notification(
+                    tah::kAppTitle,
+                    L"Перевірка нативного сповіщення Windows (NIF_INFO).",
+                    true);
+                return ok ? 1 : 0;
+            }
+
             case kWmStateUpdated: {
                 if (wparam == 1) {
                     EnableWindow(btn_refresh_, TRUE);
@@ -1283,9 +1383,8 @@ private:
                 std::unique_ptr<tah::MicMonitorStatus> st(reinterpret_cast<tah::MicMonitorStatus*>(lparam));
                 if (st) {
                     clip_state_ = st->state;
-                    clip_status_label_ = (st->state == tah::MicMonitorState::PausedOffline)
-                        ? L"Пауза (Offline)"
-                        : st->state_label;
+                    clip_alert_active_ = st->clip_alert_active;
+                    clip_status_label_ = format_mic_telemetry_line(*st);
                     repaint_window();
                 }
                 return 0;
@@ -1294,8 +1393,10 @@ private:
             case kWmMicClippingAlert: {
                 std::unique_ptr<tah::ClippingEvent> ev(reinterpret_cast<tah::ClippingEvent*>(lparam));
                 if (ev) {
+                    clip_alert_active_ = true;
+                    clip_status_label_ = L"КЛІПІНГ! Перезапустіть донгл";
                     tray_.show_notification(ev->title, ev->message, true);
-                    set_notice(ev->message, NoticeKind::Warn);
+                    set_notice(ev->message, NoticeKind::Error);
                 }
                 return 0;
             }
@@ -1375,6 +1476,12 @@ private:
                 if (wparam == kTimerDebounceTones) {
                     KillTimer(hwnd_, kTimerDebounceTones);
                     trigger_hid_write(2, pending_tones_val_);
+                    return 0;
+                }
+                if (wparam == kTimerMicTelemetry) {
+                    if (IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
+                        refresh_mic_telemetry(false);
+                    }
                     return 0;
                 }
                 break;
@@ -1506,6 +1613,7 @@ private:
     std::optional<int> display_mic_val_;
     std::optional<int> display_tones_val_;
     tah::MicMonitorState clip_state_ = tah::MicMonitorState::Disabled;
+    bool clip_alert_active_ = false;
     std::wstring clip_status_label_;
     std::wstring notice_text_ = L"Готово.";
     NoticeKind notice_kind_ = NoticeKind::Info;

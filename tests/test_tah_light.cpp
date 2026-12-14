@@ -110,52 +110,71 @@ void test_mic_clipping_and_usb_tools() {
     auto a_clean = tah::analyze_pcm16_samples(loud_clean.data(), loud_clean.size());
     EXPECT_TRUE(a_clean.rms_dbfs > -12.0 && a_clean.clip_ratio == 0.0 && !a_clean.is_clipping);
 
-    // Quiet brief spike (2% clipped, low RMS) -> false
+    // Quiet brief spike (2% clipped, low RMS ~ -17 dBFS < -16 dBFS) -> false
     std::vector<int16_t> spike(1000, 0);
     for (size_t i = 0; i < 20; ++i) spike[i] = 32767;
     auto a_spike = tah::analyze_pcm16_samples(spike.data(), spike.size());
-    EXPECT_TRUE(a_spike.clip_ratio >= 0.01 && a_spike.rms_dbfs < -12.0 && !a_spike.is_clipping);
+    EXPECT_TRUE(a_spike.clip_ratio >= 0.004 && a_spike.rms_dbfs < -16.0 && !a_spike.is_clipping);
 
-    // Sustained clipped signal -> true
-    std::vector<int16_t> clipped(1600);
-    for (size_t i = 0; i < 80; ++i) clipped[i] = (i % 2 == 0) ? 32000 : -32000;
-    for (size_t i = 80; i < 1600; ++i) clipped[i] = (i % 2 == 0) ? 14000 : -14000;
+    // Ratio-based clipping (>= 0.4% samples >= 29500 at RMS > -16 dBFS) -> true
+    std::vector<int16_t> clipped(2000);
+    for (size_t i = 0; i < 2000; ++i) clipped[i] = (i % 2 == 0) ? 10000 : -10000;
+    for (size_t i = 0; i < 10; ++i) clipped[i * 2] = 30000;  // 0.5% isolated peaks (no 4-run plateau)
     auto a_clip = tah::analyze_pcm16_samples(clipped.data(), clipped.size());
-    EXPECT_TRUE(a_clip.rms_dbfs > -12.0 && a_clip.clip_ratio >= 0.01 && a_clip.is_clipping);
+    EXPECT_TRUE(a_clip.rms_dbfs > -16.0 && a_clip.clip_ratio >= 0.004 && !a_clip.has_plateau && a_clip.is_clipping);
 
-    // Tracker 1.6s continuous + 45s cooldown
-    tah::ClippingTracker tracker(1.6, 45.0);
+    // Plateau-based clipping (4 consecutive samples >= 29500 even when ratio < 0.4%) -> true
+    std::vector<int16_t> plateau(4000);
+    for (size_t i = 0; i < 4000; ++i) plateau[i] = (i % 2 == 0) ? 10000 : -10000;
+    for (size_t i = 100; i < 104; ++i) plateau[i] = 29600;  // 0.1% ratio, 4-sample flat top
+    auto a_plat = tah::analyze_pcm16_samples(plateau.data(), plateau.size());
+    EXPECT_TRUE(a_plat.rms_dbfs > -16.0 && a_plat.clip_ratio < 0.004 && a_plat.has_plateau && a_plat.is_clipping);
+
+    // 3 consecutive samples >= 29500 (< 4 plateau and < 0.4% ratio) -> false
+    std::vector<int16_t> short_peak(4000);
+    for (size_t i = 0; i < 4000; ++i) short_peak[i] = (i % 2 == 0) ? 10000 : -10000;
+    for (size_t i = 100; i < 103; ++i) short_peak[i] = 29600;
+    auto a_short = tah::analyze_pcm16_samples(short_peak.data(), short_peak.size());
+    EXPECT_TRUE(!a_short.has_plateau && !a_short.is_clipping);
+
+    // Sliding window: >= 3 clipped frames within 15 frames (3.0s) triggers EVEN WITH PAUSES between words
+    tah::ClippingTracker tracker(15, 3, 35.0);
     double now = 100.0;
-    for (int i = 0; i < 15; ++i) {
-        EXPECT_TRUE(!tracker.update(true, 0.1, now));
-        now += 0.1;
-    }
-    EXPECT_TRUE(!tracker.update(false, 0.1, now));
-    now += 0.1;
-    for (int i = 0; i < 15; ++i) {
-        EXPECT_TRUE(!tracker.update(true, 0.1, now));
-        now += 0.1;
-    }
-    EXPECT_TRUE(tracker.update(true, 0.1, now));
+    EXPECT_TRUE(!tracker.update(true, now));   // 1/15
+    now += 0.2;
+    EXPECT_TRUE(!tracker.update(false, now));  // pause between words
+    now += 0.2;
+    EXPECT_TRUE(!tracker.update(false, now));  // pause between words
+    now += 0.2;
+    EXPECT_TRUE(!tracker.update(true, now));   // 2/15
+    now += 0.2;
+    EXPECT_TRUE(!tracker.update(false, now));  // pause
+    now += 0.2;
+    EXPECT_TRUE(tracker.update(true, now));    // 3rd clipped frame inside 3.0s window -> FIRES!
     double alert_ts = now;
-    // Suppressed during 45s cooldown
-    now = alert_ts + 20.0;
-    for (int i = 0; i < 20; ++i) {
-        EXPECT_TRUE(!tracker.update(true, 0.1, now));
-        now += 0.1;
+
+    // Suppressed during 35s cooldown
+    now = alert_ts + 15.0;
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_TRUE(!tracker.update(true, now));
+        now += 0.2;
     }
-    // Triggers again after 45s
-    now = alert_ts + 46.0;
+
+    // Old clipped frames expire once pushed out of 15-frame window
+    now = alert_ts + 40.0;
     tracker.reset();
-    bool fired_again = false;
-    for (int i = 0; i < 17; ++i) {
-        if (tracker.update(true, 0.1, now)) {
-            fired_again = true;
-            break;
-        }
-        now += 0.1;
+    EXPECT_TRUE(!tracker.update(true, now));
+    EXPECT_TRUE(!tracker.update(true, now + 0.2));
+    for (int i = 0; i < 14; ++i) {
+        EXPECT_TRUE(!tracker.update(false, now + 0.4 + i * 0.2));
     }
-    EXPECT_TRUE(fired_again);
+    EXPECT_TRUE(tracker.clipped_count_in_window() == 1);
+    EXPECT_TRUE(!tracker.update(false, now + 3.2));
+    EXPECT_TRUE(tracker.clipped_count_in_window() == 0);
+    // Triggers cleanly again after cooldown elapsed
+    EXPECT_TRUE(!tracker.update(true, now + 4.0));
+    EXPECT_TRUE(!tracker.update(true, now + 4.2));
+    EXPECT_TRUE(tracker.update(true, now + 4.4));
 
     // Mic name & VID matching
     EXPECT_TRUE(tah::is_headset_mic_match(L"Headset Microphone (Stealth 600", L""));
