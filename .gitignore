@@ -1,21 +1,19 @@
-# Python bytecode & caches
+# Build outputs & binaries
+build/
+build_light/
+dist/
+*.o
+*.obj
+*.res
+*.exe
+*.zip
+*.spec
+
+# Python caches (if switching branches locally)
 __pycache__/
 *.py[cod]
-*$py.class
-
-# Virtual environments
 .venv/
 venv/
-ENV/
-
-# PyInstaller build outputs & release archives
-build/
-dist/
-*.spec
-TurtleAudioHub.exe
-TurtleAudioHub_Portable.zip
-
-# WebView2 cache safeguard
 EBWebView/
 
 # Logs and temporary files

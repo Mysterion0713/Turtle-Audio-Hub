@@ -1,0 +1,217 @@
+#include "../src/config.h"
+#include "../src/hid_client.h"
+#include "../src/mic_monitor.h"
+#include "../src/tray.h"
+#include "../src/usb_tools.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace {
+
+int g_failed = 0;
+int g_passed = 0;
+
+#define EXPECT_TRUE(cond)                                                        \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            std::printf("FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);        \
+            ++g_failed;                                                          \
+        } else {                                                                 \
+            ++g_passed;                                                          \
+        }                                                                        \
+    } while (0)
+
+std::vector<uint8_t> pad62(const std::vector<uint8_t>& prefix) {
+    std::vector<uint8_t> out = prefix;
+    out.resize(62, 0x00);
+    return out;
+}
+
+void test_hid_protocol() {
+    // 1. Exact 62-byte Output Report 0x06
+    std::vector<uint8_t> read_bat = {0x05, 0x5A, 0x03, 0x00, 0xD6, 0x0C, 0x00};
+    auto rep = tah::build_output_report(0x80, read_bat);
+    EXPECT_TRUE(rep.has_value());
+    EXPECT_TRUE(rep->size() == 62);
+    EXPECT_TRUE((*rep)[0] == 0x06);
+    EXPECT_TRUE((*rep)[1] == 7);
+    EXPECT_TRUE((*rep)[2] == 0x80);
+    EXPECT_TRUE((*rep)[7] == 0xD6 && (*rep)[8] == 0x0C);
+    EXPECT_TRUE((*rep)[61] == 0x00);
+
+    // 2. Strictly forbidden 0x0CCE command is blocked
+    std::vector<uint8_t> forbidden = {0x05, 0x5A, 0x02, 0x00, 0xCE, 0x0C};
+    EXPECT_TRUE(!tah::validate_race_safety(forbidden));
+    EXPECT_TRUE(!tah::build_output_report(0x80, forbidden).has_value());
+
+    // 3. Battery parse with leading 05 5B ACK frame (real trace -> 93%)
+    auto bat_rep = pad62({
+        0x07, 0x10, 0x80,
+        0x05, 0x5B, 0x03, 0x00, 0xD6, 0x0C, 0x00,
+        0x05, 0x5D, 0x05, 0x00, 0xD6, 0x0C, 0x00, 0x00, 0x5D});
+    auto bat_race = tah::extract_race_buffer(bat_rep);
+    auto bat_lvl = tah::parse_battery_response(bat_race);
+    EXPECT_TRUE(bat_lvl.has_value() && *bat_lvl == 93);
+
+    // Out-of-range battery (>100) rejected
+    EXPECT_TRUE(!tah::parse_battery_response({0x05, 0x5D, 0x05, 0x00, 0xD6, 0x0C, 0x00, 0x00, 0x65}).has_value());
+
+    // 4. Multi-frame firmware response -> "1.0.4.1"
+    std::vector<uint8_t> fw_race = {
+        0x05, 0x5C, 0x03, 0x00, 0x80, 0x2C, 0x1C,
+        0x05, 0x5B, 0x03, 0x00, 0x07, 0x1C, 0x00,
+        0x05, 0x5D, 0x0C, 0x00, 0x07, 0x1C, 0x00, 0x00, 0x07,
+        '1', '.', '0', '.', '4', '.', '1'};
+    auto fw = tah::parse_firmware_response(fw_race);
+    EXPECT_TRUE(fw.has_value() && *fw == "1.0.4.1");
+
+    // 5. Audio params & EQ 1..4 guard (0 blocked)
+    constexpr uint8_t kSubMic[2] = {0x21, 0x00};
+    constexpr uint8_t kSubTones[2] = {0x20, 0x00};
+    constexpr uint8_t kSubEq[2] = {0x00, 0x00};
+
+    auto mic_val = tah::parse_audio_param_response(
+        {0x05, 0x5B, 0x06, 0x00, 0x01, 0x09, 0x21, 0x00, 0x00, 0x1F}, kSubMic, 0, 31);
+    EXPECT_TRUE(mic_val.has_value() && *mic_val == 31);
+
+    auto tones_val = tah::parse_audio_param_response(
+        {0x05, 0x5B, 0x06, 0x00, 0x01, 0x09, 0x20, 0x00, 0x00, 0x0F}, kSubTones, 0, 15);
+    EXPECT_TRUE(tones_val.has_value() && *tones_val == 15);
+
+    EXPECT_TRUE(!tah::parse_audio_param_response(
+                     {0x05, 0x5B, 0x06, 0x00, 0x01, 0x09, 0x00, 0x00, 0x00, 0x00}, kSubEq, 1, 4)
+                     .has_value());
+    EXPECT_TRUE(!tah::parse_audio_param_response(
+                     {0x05, 0x5B, 0x06, 0x00, 0x01, 0x09, 0x00, 0x00, 0x00, 0x05}, kSubEq, 1, 4)
+                     .has_value());
+    for (uint8_t p = 1; p <= 4; ++p) {
+        auto eq_val = tah::parse_audio_param_response(
+            {0x05, 0x5B, 0x06, 0x00, 0x01, 0x09, 0x00, 0x00, 0x00, p}, kSubEq, 1, 4);
+        EXPECT_TRUE(eq_val.has_value() && *eq_val == p);
+    }
+
+    // Client strictly refuses EQ 0 and 5
+    tah::TurtleHidClient client;
+    EXPECT_TRUE(!client.set_eq_preset(0));
+    EXPECT_TRUE(!client.set_eq_preset(5));
+}
+
+void test_mic_clipping_and_usb_tools() {
+    // Silence -> not clipping
+    std::vector<int16_t> silence(1600, 0);
+    auto a_sil = tah::analyze_pcm16_samples(silence.data(), silence.size());
+    EXPECT_TRUE(a_sil.rms_dbfs <= -100.0 && a_sil.clip_ratio == 0.0 && !a_sil.is_clipping);
+
+    // Loud clean audio (20000) -> high RMS, 0% clipped -> false
+    std::vector<int16_t> loud_clean(1600);
+    for (size_t i = 0; i < loud_clean.size(); ++i) loud_clean[i] = (i % 2 == 0) ? 20000 : -20000;
+    auto a_clean = tah::analyze_pcm16_samples(loud_clean.data(), loud_clean.size());
+    EXPECT_TRUE(a_clean.rms_dbfs > -12.0 && a_clean.clip_ratio == 0.0 && !a_clean.is_clipping);
+
+    // Quiet brief spike (2% clipped, low RMS) -> false
+    std::vector<int16_t> spike(1000, 0);
+    for (size_t i = 0; i < 20; ++i) spike[i] = 32767;
+    auto a_spike = tah::analyze_pcm16_samples(spike.data(), spike.size());
+    EXPECT_TRUE(a_spike.clip_ratio >= 0.01 && a_spike.rms_dbfs < -12.0 && !a_spike.is_clipping);
+
+    // Sustained clipped signal -> true
+    std::vector<int16_t> clipped(1600);
+    for (size_t i = 0; i < 80; ++i) clipped[i] = (i % 2 == 0) ? 32000 : -32000;
+    for (size_t i = 80; i < 1600; ++i) clipped[i] = (i % 2 == 0) ? 14000 : -14000;
+    auto a_clip = tah::analyze_pcm16_samples(clipped.data(), clipped.size());
+    EXPECT_TRUE(a_clip.rms_dbfs > -12.0 && a_clip.clip_ratio >= 0.01 && a_clip.is_clipping);
+
+    // Tracker 1.6s continuous + 45s cooldown
+    tah::ClippingTracker tracker(1.6, 45.0);
+    double now = 100.0;
+    for (int i = 0; i < 15; ++i) {
+        EXPECT_TRUE(!tracker.update(true, 0.1, now));
+        now += 0.1;
+    }
+    EXPECT_TRUE(!tracker.update(false, 0.1, now));
+    now += 0.1;
+    for (int i = 0; i < 15; ++i) {
+        EXPECT_TRUE(!tracker.update(true, 0.1, now));
+        now += 0.1;
+    }
+    EXPECT_TRUE(tracker.update(true, 0.1, now));
+    double alert_ts = now;
+    // Suppressed during 45s cooldown
+    now = alert_ts + 20.0;
+    for (int i = 0; i < 20; ++i) {
+        EXPECT_TRUE(!tracker.update(true, 0.1, now));
+        now += 0.1;
+    }
+    // Triggers again after 45s
+    now = alert_ts + 46.0;
+    tracker.reset();
+    bool fired_again = false;
+    for (int i = 0; i < 17; ++i) {
+        if (tracker.update(true, 0.1, now)) {
+            fired_again = true;
+            break;
+        }
+        now += 0.1;
+    }
+    EXPECT_TRUE(fired_again);
+
+    // Mic name & VID matching
+    EXPECT_TRUE(tah::is_headset_mic_match(L"Headset Microphone (Stealth 600", L""));
+    EXPECT_TRUE(tah::is_headset_mic_match(L"Turtle Beach Mic", L""));
+    EXPECT_TRUE(tah::is_headset_mic_match(
+        L"Headset Microphone (Xbox Contro",
+        L"\\\\?\\usb#vid_10f5&pid_004c&iga_00#7&1234#{6994ad04}"));
+    EXPECT_TRUE(!tah::is_headset_mic_match(
+        L"Microphone (Realtek(R) Audio)",
+        L"\\\\?\\hdaudio#func_01&ven_10ec#{6994ad04}"));
+
+    // Parent composite USB selection (strictly ignores &MI_*, &IGA_*, HID\*)
+    std::vector<std::wstring> devs = {
+        L"HID\\VID_10F5&PID_004C&MI_03\\8&12345&0&0000",
+        L"USB\\VID_10F5&PID_004C&MI_00\\7&12345&0&0000",
+        L"USB\\VID_10F5&PID_004C&IGA_00\\7&26F0F6A8&1&0000",
+        L"USB\\VID_10F5&PID_004C\\0000000000000000",
+        L"USB\\VID_046D&PID_C539\\5&11111&0&1",
+    };
+    auto parent = tah::select_parent_dongle_instance_id(devs);
+    EXPECT_TRUE(parent.has_value() && *parent == L"USB\\VID_10F5&PID_004C\\0000000000000000");
+
+    std::vector<std::wstring> only_children = {
+        L"USB\\VID_10F5&PID_004C&MI_00\\7&12345&0&0000",
+        L"USB\\VID_10F5&PID_004C&IGA_00\\7&12345&0&0000",
+        L"HID\\VID_10F5&PID_004B&MI_03\\8&12345&0&0000",
+    };
+    EXPECT_TRUE(!tah::select_parent_dongle_instance_id(only_children).has_value());
+}
+
+void test_tray_notifier_and_icon() {
+    tah::BatteryNotifier n;
+    EXPECT_TRUE(!n.evaluate(50, true).has_value());
+    auto a20 = n.evaluate(20, true);
+    EXPECT_TRUE(a20.has_value());
+    EXPECT_TRUE(!n.evaluate(18, true).has_value());  // One-shot
+    auto a10 = n.evaluate(10, true);
+    EXPECT_TRUE(a10.has_value());
+    EXPECT_TRUE(!n.evaluate(8, true).has_value());   // One-shot
+    EXPECT_TRUE(!n.evaluate(25, true).has_value());  // Resets hysteresis
+    EXPECT_TRUE(n.evaluate(19, true).has_value());   // Fires again after recharge
+
+    HICON ic1 = tah::create_battery_badge_icon(88, true);
+    HICON ic2 = tah::create_battery_badge_icon(std::nullopt, false);
+    EXPECT_TRUE(ic1 != nullptr);
+    EXPECT_TRUE(ic2 != nullptr);
+    if (ic1) DestroyIcon(ic1);
+    if (ic2) DestroyIcon(ic2);
+}
+
+}  // namespace
+
+int main() {
+    test_hid_protocol();
+    test_mic_clipping_and_usb_tools();
+    test_tray_notifier_and_icon();
+    std::printf("TAH_Light C++ unit tests: %d passed, %d failed\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}
