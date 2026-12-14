@@ -1,4 +1,5 @@
 #include "config.h"
+#include "dark_ui.h"
 #include "gip_unlocker.h"
 #include "hid_client.h"
 #include "mic_monitor.h"
@@ -33,33 +34,30 @@ constexpr UINT kWmSelfTestDone = WM_APP + 15;
 constexpr UINT_PTR kTimerDebounceMic = 101;
 constexpr UINT_PTR kTimerDebounceTones = 102;
 constexpr DWORD kDebounceMs = 200;
+constexpr ULONGLONG kTrayClickDebounceMs = 180;
 
 constexpr DWORD kPollIntervalOnlineMs = 60000;
 constexpr DWORD kPollIntervalReconnectMs = 5000;
 
 enum ControlId : int {
-    kCtrlStatusLabel = 1001,
     kCtrlRefreshBtn = 1002,
-    kCtrlBatteryLabel = 1003,
-    kCtrlBatteryBar = 1004,
-    kCtrlFwLabel = 1005,
-
-    kCtrlMicLabel = 1010,
     kCtrlMicSlider = 1011,
-    kCtrlTonesLabel = 1012,
     kCtrlTonesSlider = 1013,
     kCtrlEq1 = 1021,
     kCtrlEq2 = 1022,
     kCtrlEq3 = 1023,
     kCtrlEq4 = 1024,
-
-    kCtrlClipCheck = 1030,
-    kCtrlClipStatus = 1031,
+    kCtrlClipSwitch = 1030,
     kCtrlRestartDongleBtn = 1032,
     kCtrlUsbPowerFixBtn = 1033,
-    kCtrlNoticeText = 1034,
+    kCtrlAutostartSwitch = 1040,
+};
 
-    kCtrlAutostartCheck = 1040,
+enum class NoticeKind {
+    Info,
+    Success,
+    Warn,
+    Error,
 };
 
 struct ActionCompletion {
@@ -67,6 +65,68 @@ struct ActionCompletion {
     bool from_tray = false;
     tah::UsbActionResult result;
 };
+
+// Per-control hover tracker via Win32 SetWindowSubclass (zero flicker + hand cursor).
+struct HoverSubclassState {
+    bool hovered = false;
+    bool tracking = false;
+};
+
+LRESULT CALLBACK hover_ctrl_subclass_proc(
+    HWND hwnd,
+    UINT msg,
+    WPARAM wparam,
+    LPARAM lparam,
+    UINT_PTR subclass_id,
+    DWORD_PTR ref_data) {
+    auto* st = reinterpret_cast<HoverSubclassState*>(ref_data);
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_SETCURSOR:
+            if (IsWindowEnabled(hwnd)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            break;
+        case WM_MOUSEMOVE:
+            if (st && !st->tracking) {
+                TRACKMOUSEEVENT tme = {};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+                st->tracking = true;
+                if (!st->hovered) {
+                    st->hovered = true;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            break;
+        case WM_MOUSELEAVE:
+            if (st) {
+                st->tracking = false;
+                if (st->hovered) {
+                    st->hovered = false;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            break;
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hwnd, &hover_ctrl_subclass_proc, subclass_id);
+            delete st;
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
+}
+
+void attach_hover_subclass(HWND ctrl, UINT_PTR uid, HoverSubclassState** out_ptr) {
+    auto* st = new HoverSubclassState();
+    if (out_ptr) {
+        *out_ptr = st;
+    }
+    SetWindowSubclass(ctrl, &hover_ctrl_subclass_proc, uid, reinterpret_cast<DWORD_PTR>(st));
+}
 
 std::wstring get_current_desktop_tag() {
     HDESK hdesk = GetThreadDesktop(GetCurrentThreadId());
@@ -128,10 +188,14 @@ public:
         app_data_dir_ = tah::get_app_data_dir();
         ini_path_ = tah::get_ini_path(app_data_dir_);
         cfg_ = tah::load_config(ini_path_);
+        autostart_enabled_ = tah::is_autostart_enabled();
+        clip_status_label_ = cfg_.clipping_detector_enabled ? L"Пауза (Offline)" : L"Вимкнено";
 
         stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         wake_poll_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         first_poll_done_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+        card_brush_ = CreateSolidBrush(tah::theme::kCardBg);
 
         mic_monitor_ = std::make_unique<tah::MicClippingMonitor>(
             cfg_.clipping_detector_enabled,
@@ -141,8 +205,12 @@ public:
 
     ~TahLightApp() {
         shutdown();
-        if (ui_font_) DeleteObject(ui_font_);
-        if (bold_font_) DeleteObject(bold_font_);
+        if (font_hero_) DeleteObject(font_hero_);
+        if (font_title_) DeleteObject(font_title_);
+        if (font_ui_) DeleteObject(font_ui_);
+        if (font_ui_bold_) DeleteObject(font_ui_bold_);
+        if (font_small_) DeleteObject(font_small_);
+        if (card_brush_) DeleteObject(card_brush_);
         if (stop_event_) CloseHandle(stop_event_);
         if (wake_poll_event_) CloseHandle(wake_poll_event_);
         if (first_poll_done_) CloseHandle(first_poll_done_);
@@ -153,7 +221,7 @@ public:
 
         INITCOMMONCONTROLSEX icc = {};
         icc.dwSize = sizeof(icc);
-        icc.dwICC = ICC_BAR_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES;
+        icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
         InitCommonControlsEx(&icc);
 
         WNDCLASSEXW wc = {};
@@ -164,21 +232,20 @@ public:
         wc.hIcon = LoadIconW(hinst_, MAKEINTRESOURCEW(IDI_APP_ICON));
         wc.hIconSm = wc.hIcon;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hbrBackground = nullptr;  // Painted via double-buffered WM_PAINT
         wc.lpszClassName = kWindowClassName;
 
         if (!RegisterClassExW(&wc)) {
             return 1;
         }
 
-        // Compute DPI-scaled window size.
         HDC hdc = GetDC(nullptr);
         dpi_ = hdc ? GetDeviceCaps(hdc, LOGPIXELSX) : 96;
         if (hdc) ReleaseDC(nullptr, hdc);
         if (dpi_ <= 0) dpi_ = 96;
 
-        DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        RECT rc = {0, 0, sx(384), sx(486)};
+        DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        RECT rc = {0, 0, sx(388), sx(570)};
         AdjustWindowRectEx(&rc, style, FALSE, 0);
 
         int win_w = rc.right - rc.left;
@@ -205,6 +272,7 @@ public:
             return 1;
         }
 
+        tah::apply_dark_window_frame(hwnd_);
         tray_.init(hwnd_);
         ShowWindow(hwnd_, SW_SHOW);
         UpdateWindow(hwnd_);
@@ -266,37 +334,20 @@ private:
     }
 
     void create_fonts() {
-        NONCLIENTMETRICSW ncm = {};
-        ncm.cbSize = sizeof(ncm);
-        if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
-            ui_font_ = CreateFontIndirectW(&ncm.lfMessageFont);
-            LOGFONTW lf_bold = ncm.lfMessageFont;
-            lf_bold.lfWeight = FW_SEMIBOLD;
-            bold_font_ = CreateFontIndirectW(&lf_bold);
-        }
-        if (!ui_font_) {
-            ui_font_ = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-        }
-        if (!bold_font_) {
-            bold_font_ = ui_font_;
-        }
+        font_hero_ = tah::create_segoe_font(26, FW_BOLD, dpi_);
+        font_title_ = tah::create_segoe_font(10, FW_SEMIBOLD, dpi_);
+        font_ui_ = tah::create_segoe_font(9, FW_NORMAL, dpi_);
+        font_ui_bold_ = tah::create_segoe_font(9, FW_SEMIBOLD, dpi_);
+        font_small_ = tah::create_segoe_font(8, FW_NORMAL, dpi_);
     }
 
-    HWND make_ctrl(
-        const wchar_t* cls,
-        const wchar_t* text,
-        DWORD style,
-        int x,
-        int y,
-        int w,
-        int h,
-        int id = 0,
-        bool bold = false) {
-        HWND ctrl = CreateWindowExW(
+    HWND make_owner_button(
+        const wchar_t* text, int x, int y, int w, int h, int id, HoverSubclassState** hover_slot) {
+        HWND btn = CreateWindowExW(
             0,
-            cls,
+            L"BUTTON",
             text,
-            WS_CHILD | WS_VISIBLE | style,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             sx(x),
             sx(y),
             sx(w),
@@ -305,59 +356,68 @@ private:
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
             hinst_,
             nullptr);
-        if (ctrl) {
-            SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(bold ? bold_font_ : ui_font_), TRUE);
+        if (btn) {
+            SendMessageW(btn, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_bold_), TRUE);
+            attach_hover_subclass(btn, static_cast<UINT_PTR>(id), hover_slot);
         }
-        return ctrl;
+        return btn;
     }
 
     void build_all_controls() {
         create_fonts();
 
-        // Group 1: Headset Status (Y: 10..108)
-        make_ctrl(L"BUTTON", L"Статус гарнітури", BS_GROUPBOX, 12, 8, 360, 96);
-        lbl_status_ = make_ctrl(L"STATIC", L"Статус: Завантаження…", SS_LEFT | SS_NOPREFIX, 24, 28, 244, 20, kCtrlStatusLabel, true);
-        btn_refresh_ = make_ctrl(L"BUTTON", L"Оновити", BS_PUSHBUTTON | WS_TABSTOP, 276, 24, 84, 24, kCtrlRefreshBtn);
-        lbl_battery_ = make_ctrl(L"STATIC", L"Заряд: --%", SS_LEFT | SS_NOPREFIX, 24, 54, 92, 18, kCtrlBatteryLabel);
-        pb_battery_ = make_ctrl(PROGRESS_CLASSW, L"", PBS_SMOOTH, 118, 54, 242, 16, kCtrlBatteryBar);
-        SendMessageW(pb_battery_, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
-        SendMessageW(pb_battery_, PBM_SETPOS, 0, 0);
-        lbl_fw_ = make_ctrl(L"STATIC", L"Донгл: —   |   Гарнітура: —", SS_LEFT | SS_NOPREFIX, 24, 78, 336, 18, kCtrlFwLabel);
+        // Card 1: Refresh button (top-right inside Card 1)
+        btn_refresh_ = make_owner_button(L"Оновити", 280, 22, 82, 26, kCtrlRefreshBtn, &hov_refresh_);
 
-        // Group 2: Audio & EQ Controls (Y: 112..308)
-        make_ctrl(L"BUTTON", L"Аудіо та еквалайзер", BS_GROUPBOX, 12, 110, 360, 196);
-        lbl_mic_ = make_ctrl(L"STATIC", L"Mic Monitor (0–31): --", SS_LEFT | SS_NOPREFIX, 24, 130, 336, 18, kCtrlMicLabel);
-        sld_mic_ = make_ctrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 20, 147, 342, 26, kCtrlMicSlider);
+        // Card 2: Mic Monitor & Tones custom dark trackbars + 2x2 EQ buttons
+        sld_mic_ = CreateWindowExW(
+            0,
+            TRACKBAR_CLASSW,
+            L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+            sx(24),
+            sx(176),
+            sx(340),
+            sx(26),
+            hwnd_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCtrlMicSlider)),
+            hinst_,
+            nullptr);
         SendMessageW(sld_mic_, TBM_SETRANGE, TRUE, MAKELPARAM(0, 31));
-        SendMessageW(sld_mic_, TBM_SETTICFREQ, 4, 0);
         SendMessageW(sld_mic_, TBM_SETPOS, TRUE, 16);
+        attach_hover_subclass(sld_mic_, kCtrlMicSlider, &hov_mic_slider_);
 
-        lbl_tones_ = make_ctrl(L"STATIC", L"Гучність сигналів / Tones (0–15): --", SS_LEFT | SS_NOPREFIX, 24, 176, 336, 18, kCtrlTonesLabel);
-        sld_tones_ = make_ctrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 20, 193, 342, 26, kCtrlTonesSlider);
+        sld_tones_ = CreateWindowExW(
+            0,
+            TRACKBAR_CLASSW,
+            L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+            sx(24),
+            sx(226),
+            sx(340),
+            sx(26),
+            hwnd_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCtrlTonesSlider)),
+            hinst_,
+            nullptr);
         SendMessageW(sld_tones_, TBM_SETRANGE, TRUE, MAKELPARAM(0, 15));
-        SendMessageW(sld_tones_, TBM_SETTICFREQ, 3, 0);
         SendMessageW(sld_tones_, TBM_SETPOS, TRUE, 8);
+        attach_hover_subclass(sld_tones_, kCtrlTonesSlider, &hov_tones_slider_);
 
-        make_ctrl(L"STATIC", L"EQ Preset (1–4):", SS_LEFT | SS_NOPREFIX, 24, 223, 140, 18);
-        btn_eq_[0] = make_ctrl(L"BUTTON", L"1: Signature Sound", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP | WS_TABSTOP, 24, 242, 164, 25, kCtrlEq1);
-        btn_eq_[1] = make_ctrl(L"BUTTON", L"2: Bass Boost", BS_AUTORADIOBUTTON | BS_PUSHLIKE, 196, 242, 164, 25, kCtrlEq2);
-        btn_eq_[2] = make_ctrl(L"BUTTON", L"3: Bass + Treble", BS_AUTORADIOBUTTON | BS_PUSHLIKE, 24, 272, 164, 25, kCtrlEq3);
-        btn_eq_[3] = make_ctrl(L"BUTTON", L"4: Vocal Boost", BS_AUTORADIOBUTTON | BS_PUSHLIKE, 196, 272, 164, 25, kCtrlEq4);
+        btn_eq_[0] = make_owner_button(L"1  Signature Sound", 26, 276, 164, 28, kCtrlEq1, &hov_eq_[0]);
+        btn_eq_[1] = make_owner_button(L"2  Bass Boost", 198, 276, 164, 28, kCtrlEq2, &hov_eq_[1]);
+        btn_eq_[2] = make_owner_button(L"3  Bass + Treble", 26, 310, 164, 28, kCtrlEq3, &hov_eq_[2]);
+        btn_eq_[3] = make_owner_button(L"4  Vocal Boost", 198, 310, 164, 28, kCtrlEq4, &hov_eq_[3]);
 
-        // Group 3: Mic Protection & USB Tools (Y: 314..450)
-        make_ctrl(L"BUTTON", L"Захист мікрофона та USB", BS_GROUPBOX, 12, 312, 360, 138);
-        chk_clip_ = make_ctrl(L"BUTTON", L"Детектор кліпінгу мікрофона", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 332, 206, 20, kCtrlClipCheck);
-        SendMessageW(chk_clip_, BM_SETCHECK, cfg_.clipping_detector_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-        lbl_clip_status_ = make_ctrl(L"STATIC", cfg_.clipping_detector_enabled ? L"Пауза (Offline)" : L"Вимкнено", SS_RIGHT | SS_NOPREFIX, 232, 334, 128, 18, kCtrlClipStatus);
+        // Card 3: Clipping detector pill switch + USB action buttons
+        sw_clip_ = make_owner_button(L"", 318, 370, 44, 22, kCtrlClipSwitch, &hov_clip_sw_);
+        btn_restart_dongle_ = make_owner_button(
+            L"Перезапустити донгл", 26, 404, 336, 28, kCtrlRestartDongleBtn, &hov_restart_);
+        btn_usb_fix_ = make_owner_button(
+            L"Вимкнути енергозбереження USB (фікс Windows)", 26, 438, 336, 28, kCtrlUsbPowerFixBtn, &hov_usbfix_);
 
-        btn_restart_dongle_ = make_ctrl(L"BUTTON", L"Перезапустити донгл", BS_PUSHBUTTON | WS_TABSTOP, 24, 358, 336, 26, kCtrlRestartDongleBtn);
-        btn_usb_fix_ = make_ctrl(L"BUTTON", L"Вимкнути енергозбереження USB (фікс Windows)", BS_PUSHBUTTON | WS_TABSTOP, 24, 389, 336, 26, kCtrlUsbPowerFixBtn);
-        lbl_notice_ = make_ctrl(L"STATIC", L"Готово.", SS_LEFT | SS_NOPREFIX, 24, 420, 336, 26, kCtrlNoticeText);
-
-        // Footer row (Y: 456..478)
-        chk_autostart_ = make_ctrl(L"BUTTON", L"Автозапуск із Windows", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 456, 210, 20, kCtrlAutostartCheck);
-        SendMessageW(chk_autostart_, BM_SETCHECK, tah::is_autostart_enabled() ? BST_CHECKED : BST_UNCHECKED, 0);
-        make_ctrl(L"STATIC", L"TAH Light v1.1.0", SS_RIGHT | SS_NOPREFIX, 248, 458, 120, 18);
+        // Card 4: Autostart pill switch
+        sw_autostart_ = make_owner_button(L"", 318, 526, 44, 22, kCtrlAutostartSwitch, &hov_autostart_sw_);
 
         set_audio_controls_enabled(false);
     }
@@ -371,31 +431,15 @@ private:
         }
     }
 
+    void repaint_window() {
+        if (hwnd_) {
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+
     void apply_headset_state_to_ui(const tah::HeadsetState& st) {
         ui_state_ = st;
         bool online = (st.status == tah::HeadsetStatus::Online);
-
-        std::wstring status_text = L"Статус: " + st.status_label;
-        if (online && st.battery.has_value()) {
-            status_text += L" (" + std::to_wstring(*st.battery) + L"%)";
-        } else if (st.status == tah::HeadsetStatus::NoDongle && st.xbox_gip_mode) {
-            status_text += L" (Xbox GIP)";
-        }
-        SetWindowTextW(lbl_status_, status_text.c_str());
-
-        if (online && st.battery.has_value()) {
-            std::wstring bat_str = L"Заряд: " + std::to_wstring(*st.battery) + L"%";
-            SetWindowTextW(lbl_battery_, bat_str.c_str());
-            SendMessageW(pb_battery_, PBM_SETPOS, static_cast<WPARAM>(*st.battery), 0);
-        } else {
-            SetWindowTextW(lbl_battery_, L"Заряд: --%");
-            SendMessageW(pb_battery_, PBM_SETPOS, 0, 0);
-        }
-
-        std::wstring dfw = st.dongle_fw.empty() ? L"—" : tah::utf8_to_wide(st.dongle_fw);
-        std::wstring hfw = st.headset_fw.empty() ? L"—" : tah::utf8_to_wide(st.headset_fw);
-        std::wstring fw_line = L"Донгл: " + dfw + L"   |   Гарнітура: " + hfw;
-        SetWindowTextW(lbl_fw_, fw_line.c_str());
 
         set_audio_controls_enabled(online);
 
@@ -403,46 +447,45 @@ private:
         updating_controls_ = true;
         if (online) {
             if (st.mic_monitor.has_value() && now >= mic_interact_until_) {
+                display_mic_val_ = *st.mic_monitor;
                 SendMessageW(sld_mic_, TBM_SETPOS, TRUE, *st.mic_monitor);
-                std::wstring t = L"Mic Monitor (0–31): " + std::to_wstring(*st.mic_monitor);
-                SetWindowTextW(lbl_mic_, t.c_str());
             }
             if (st.tones.has_value() && now >= tones_interact_until_) {
+                display_tones_val_ = *st.tones;
                 SendMessageW(sld_tones_, TBM_SETPOS, TRUE, *st.tones);
-                std::wstring t = L"Гучність сигналів / Tones (0–15): " + std::to_wstring(*st.tones);
-                SetWindowTextW(lbl_tones_, t.c_str());
-            }
-            if (st.eq_preset.has_value()) {
-                int eq = *st.eq_preset;
-                for (int i = 0; i < 4; ++i) {
-                    SendMessageW(btn_eq_[i], BM_SETCHECK, (eq == i + 1) ? BST_CHECKED : BST_UNCHECKED, 0);
-                }
             }
         } else {
-            SetWindowTextW(lbl_mic_, L"Mic Monitor (0–31): --");
-            SetWindowTextW(lbl_tones_, L"Гучність сигналів / Tones (0–15): --");
-            for (int i = 0; i < 4; ++i) {
-                SendMessageW(btn_eq_[i], BM_SETCHECK, BST_UNCHECKED, 0);
-            }
+            display_mic_val_.reset();
+            display_tones_val_.reset();
         }
         updating_controls_ = false;
+
+        for (HWND b : btn_eq_) {
+            InvalidateRect(b, nullptr, FALSE);
+        }
+        InvalidateRect(sld_mic_, nullptr, FALSE);
+        InvalidateRect(sld_tones_, nullptr, FALSE);
+        repaint_window();
 
         tray_.update_state(st);
     }
 
-    void set_notice(const std::wstring& msg) {
-        if (lbl_notice_) {
-            SetWindowTextW(lbl_notice_, msg.c_str());
-        }
+    void set_notice(const std::wstring& msg, NoticeKind kind = NoticeKind::Info) {
+        notice_text_ = msg;
+        notice_kind_ = kind;
+        repaint_window();
     }
 
     void show_window() {
         if (!hwnd_ || quitting_.load()) return;
-        ShowWindow(hwnd_, SW_SHOWNORMAL);
         if (IsIconic(hwnd_)) {
             ShowWindow(hwnd_, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd_, SW_SHOW);
         }
         SetForegroundWindow(hwnd_);
+        tah::apply_dark_window_frame(hwnd_);
+        repaint_window();
     }
 
     void hide_window() {
@@ -460,19 +503,244 @@ private:
         }
     }
 
+    void paint_main_window(HDC paint_dc) {
+        RECT client = {};
+        GetClientRect(hwnd_, &client);
+        int cw = client.right - client.left;
+        int ch = client.bottom - client.top;
+        if (cw <= 0 || ch <= 0) return;
+
+        tah::DibCanvas canvas(paint_dc, cw, ch);
+        if (!canvas.valid()) return;
+
+        canvas.clear(tah::theme::kWindowBg);
+
+        const float card_r = static_cast<float>(sx(10));
+        auto draw_card = [&](int x, int y, int w, int h) {
+            canvas.fill_rounded_rect(
+                static_cast<float>(sx(x)),
+                static_cast<float>(sx(y)),
+                static_cast<float>(sx(w)),
+                static_cast<float>(sx(h)),
+                card_r,
+                tah::theme::kCardBg,
+                tah::theme::kCardBorder,
+                1.0f);
+        };
+
+        // 4 flat rounded dark cards
+        draw_card(14, 12, 360, 122);   // Card 1: Status & Battery
+        draw_card(14, 146, 360, 202);  // Card 2: Audio & EQ
+        draw_card(14, 360, 360, 144);  // Card 3: Mic protection & USB tools
+        draw_card(14, 516, 360, 42);   // Card 4: Autostart footer
+
+        // --- Card 1 content ---
+        bool online = (ui_state_.status == tah::HeadsetStatus::Online);
+        COLORREF dot_col = tah::theme::kBatCrit;
+        std::wstring status_text = ui_state_.status_label;
+        if (online) {
+            dot_col = tah::theme::kBatGood;
+        } else if (ui_state_.status == tah::HeadsetStatus::Offline) {
+            dot_col = tah::theme::kBatWarn;
+        } else if (ui_state_.xbox_gip_mode) {
+            status_text = L"Донгл (Xbox GIP)";
+            dot_col = tah::theme::kBatWarn;
+        }
+
+        // Status pill
+        canvas.fill_rounded_rect(
+            static_cast<float>(sx(26)),
+            static_cast<float>(sx(23)),
+            static_cast<float>(sx(158)),
+            static_cast<float>(sx(24)),
+            static_cast<float>(sx(12)),
+            tah::theme::kBtnNormal,
+            tah::theme::kCardBorder,
+            1.0f);
+        canvas.fill_circle(
+            static_cast<float>(sx(38)),
+            static_cast<float>(sx(35)),
+            static_cast<float>(sx(4)),
+            dot_col);
+        canvas.draw_text(
+            status_text,
+            {sx(48), sx(23), sx(178), sx(47)},
+            font_ui_bold_,
+            tah::theme::kTextPrimary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        // Hero battery readout
+        std::wstring bat_str =
+            (online && ui_state_.battery.has_value())
+                ? (std::to_wstring(*ui_state_.battery) + L"%")
+                : L"--%";
+        canvas.draw_text(
+            bat_str,
+            {sx(26), sx(53), sx(152), sx(100)},
+            font_hero_,
+            online ? tah::theme::kTextPrimary : tah::theme::kTextDim,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        // Right-aligned device & firmware info
+        std::wstring dev_title =
+            ui_state_.device_name.empty() ? L"Stealth 600 Gen 2 USB" : ui_state_.device_name;
+        if (dev_title.size() > 28) {
+            dev_title = L"Stealth 600 Gen 2";
+        }
+        std::wstring dfw = ui_state_.dongle_fw.empty() ? L"—" : tah::utf8_to_wide(ui_state_.dongle_fw);
+        std::wstring hfw = ui_state_.headset_fw.empty() ? L"—" : tah::utf8_to_wide(ui_state_.headset_fw);
+        std::wstring fw_str = L"Донгл: " + dfw + L"  •  Гарнітура: " + hfw;
+
+        canvas.draw_text(
+            dev_title,
+            {sx(154), sx(58), sx(362), sx(76)},
+            font_ui_bold_,
+            tah::theme::kTextPrimary,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        canvas.draw_text(
+            fw_str,
+            {sx(144), sx(78), sx(362), sx(96)},
+            font_small_,
+            tah::theme::kTextMuted,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        // Custom flat rounded battery bar (#262C36 track, #22C55E >20%, #EAB308 11..20%, #EF4444 <=10%)
+        float bar_x = static_cast<float>(sx(26));
+        float bar_y = static_cast<float>(sx(110));
+        float bar_w = static_cast<float>(sx(336));
+        float bar_h = static_cast<float>(sx(10));
+        float bar_r = bar_h * 0.5f;
+        canvas.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_r, tah::theme::kBatTrack);
+        if (online && ui_state_.battery.has_value()) {
+            int lvl = std::max(0, std::min(100, *ui_state_.battery));
+            if (lvl > 0) {
+                COLORREF fill_col = tah::theme::kBatGood;
+                if (lvl <= 10) {
+                    fill_col = tah::theme::kBatCrit;
+                } else if (lvl <= 20) {
+                    fill_col = tah::theme::kBatWarn;
+                }
+                float fill_w = std::max(bar_h, bar_w * (static_cast<float>(lvl) / 100.0f));
+                canvas.fill_rounded_rect(bar_x, bar_y, fill_w, bar_h, bar_r, fill_col);
+            }
+        }
+
+        // --- Card 2 content ---
+        canvas.draw_text(
+            L"Mic Monitor (0–31)",
+            {sx(26), sx(156), sx(280), sx(174)},
+            font_ui_bold_,
+            online ? tah::theme::kTextPrimary : tah::theme::kTextMuted,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        std::wstring mic_val_str =
+            (online && display_mic_val_.has_value()) ? std::to_wstring(*display_mic_val_) : L"--";
+        canvas.draw_text(
+            mic_val_str,
+            {sx(300), sx(156), sx(362), sx(174)},
+            font_ui_bold_,
+            online ? tah::theme::kAccent : tah::theme::kTextDim,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        canvas.draw_text(
+            L"Гучність сигналів / Tones (0–15)",
+            {sx(26), sx(206), sx(280), sx(224)},
+            font_ui_bold_,
+            online ? tah::theme::kTextPrimary : tah::theme::kTextMuted,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        std::wstring tones_val_str =
+            (online && display_tones_val_.has_value()) ? std::to_wstring(*display_tones_val_) : L"--";
+        canvas.draw_text(
+            tones_val_str,
+            {sx(300), sx(206), sx(362), sx(224)},
+            font_ui_bold_,
+            online ? tah::theme::kAccent : tah::theme::kTextDim,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        canvas.draw_text(
+            L"EQ PRESET",
+            {sx(26), sx(256), sx(200), sx(272)},
+            font_small_,
+            tah::theme::kTextMuted,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        // --- Card 3 content ---
+        canvas.draw_text(
+            L"Детектор кліпінгу мікрофона",
+            {sx(26), sx(366), sx(306), sx(384)},
+            font_ui_bold_,
+            tah::theme::kTextPrimary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        COLORREF clip_col = (clip_state_ == tah::MicMonitorState::Monitoring)
+            ? tah::theme::kAccent
+            : tah::theme::kTextMuted;
+        canvas.draw_text(
+            clip_status_label_,
+            {sx(26), sx(383), sx(306), sx(398)},
+            font_small_,
+            clip_col,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        COLORREF notice_col = tah::theme::kTextMuted;
+        if (notice_kind_ == NoticeKind::Success) notice_col = tah::theme::kBatGood;
+        else if (notice_kind_ == NoticeKind::Warn) notice_col = tah::theme::kBatWarn;
+        else if (notice_kind_ == NoticeKind::Error) notice_col = tah::theme::kBatCrit;
+
+        canvas.draw_text(
+            notice_text_,
+            {sx(26), sx(471), sx(362), sx(500)},
+            font_small_,
+            notice_col,
+            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        // --- Card 4 content ---
+        canvas.draw_text(
+            L"Автозапуск із Windows",
+            {sx(26), sx(516), sx(240), sx(558)},
+            font_ui_bold_,
+            tah::theme::kTextPrimary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        canvas.draw_text(
+            L"v1.1.0",
+            {sx(242), sx(516), sx(308), sx(558)},
+            font_small_,
+            tah::theme::kTextDim,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        canvas.blit_to(paint_dc, 0, 0);
+    }
+
+    void toggle_clipping_detector() {
+        cfg_.clipping_detector_enabled = !cfg_.clipping_detector_enabled;
+        tah::save_config(cfg_, ini_path_);
+        auto st = mic_monitor_->set_enabled(cfg_.clipping_detector_enabled);
+        clip_state_ = st.state;
+        clip_status_label_ = (st.state == tah::MicMonitorState::PausedOffline)
+            ? L"Пауза (Offline)"
+            : st.state_label;
+        InvalidateRect(sw_clip_, nullptr, FALSE);
+        repaint_window();
+    }
+
+    void toggle_autostart() {
+        autostart_enabled_ = tah::set_autostart_enabled(!autostart_enabled_);
+        InvalidateRect(sw_autostart_, nullptr, FALSE);
+    }
+
     // Async worker dispatchers
     void trigger_manual_refresh() {
         if (refresh_busy_.exchange(true)) {
             return;
         }
         EnableWindow(btn_refresh_, FALSE);
-        set_notice(L"Оновлення стану гарнітури…");
+        InvalidateRect(btn_refresh_, nullptr, FALSE);
+        set_notice(L"Оновлення стану гарнітури…", NoticeKind::Info);
         HANDLE th = CreateThread(nullptr, 0, &TahLightApp::refresh_worker_proc, this, 0, nullptr);
         if (th) {
             CloseHandle(th);
         } else {
             refresh_busy_.store(false);
             EnableWindow(btn_refresh_, TRUE);
+            InvalidateRect(btn_refresh_, nullptr, FALSE);
         }
     }
 
@@ -516,12 +784,14 @@ private:
 
     void trigger_restart_dongle(bool from_tray) {
         if (usb_action_busy_.exchange(true)) {
-            set_notice(L"Операція з USB вже виконується. Зачекайте кілька секунд.");
+            set_notice(L"Операція з USB вже виконується. Зачекайте кілька секунд.", NoticeKind::Warn);
             return;
         }
         EnableWindow(btn_restart_dongle_, FALSE);
         EnableWindow(btn_usb_fix_, FALSE);
-        set_notice(L"Перезапуск USB-донгла (підтвердіть UAC)…");
+        InvalidateRect(btn_restart_dongle_, nullptr, FALSE);
+        InvalidateRect(btn_usb_fix_, nullptr, FALSE);
+        set_notice(L"Перезапуск USB-донгла (підтвердіть UAC)…", NoticeKind::Info);
 
         struct RestartArg {
             TahLightApp* app;
@@ -544,7 +814,6 @@ private:
                 if (!done->result.ok) {
                     a->app->mic_monitor_->pause_for_reset(0.5);
                 } else {
-                    // Schedule delayed reconnect poll (~2.8s).
                     HANDLE rth = CreateThread(
                         nullptr,
                         0,
@@ -586,12 +855,14 @@ private:
 
     void trigger_usb_power_fix() {
         if (usb_action_busy_.exchange(true)) {
-            set_notice(L"Операція з USB вже виконується. Зачекайте кілька секунд.");
+            set_notice(L"Операція з USB вже виконується. Зачекайте кілька секунд.", NoticeKind::Warn);
             return;
         }
         EnableWindow(btn_restart_dongle_, FALSE);
         EnableWindow(btn_usb_fix_, FALSE);
-        set_notice(L"Застосування фіксу енергозбереження USB (підтвердіть UAC)…");
+        InvalidateRect(btn_restart_dongle_, nullptr, FALSE);
+        InvalidateRect(btn_usb_fix_, nullptr, FALSE);
+        set_notice(L"Застосування фіксу енергозбереження USB (підтвердіть UAC)…", NoticeKind::Info);
 
         HANDLE th = CreateThread(
             nullptr,
@@ -678,7 +949,6 @@ private:
         DWORD total_timeout_ms = static_cast<DWORD>(std::max(3, app->self_test_timeout_sec_)) * 1000;
         ULONGLONG hard_deadline = GetTickCount64() + total_timeout_ms;
 
-        // Wait for initial HID poll (bounded by hard timeout).
         ULONGLONG now = GetTickCount64();
         DWORD poll_wait = (hard_deadline > now + 2000) ? static_cast<DWORD>(hard_deadline - now - 2000) : 1000;
         WaitForSingleObject(app->first_poll_done_, std::min<DWORD>(poll_wait, 7000));
@@ -688,7 +958,7 @@ private:
         auto parent_usb = tah::find_parent_dongle_instance_id();
         auto gip_diag = tah::AirohaGipUnlocker::instance().get_diagnostics();
 
-        // Exercise waveIn mic monitor start -> active/searching -> pause offline -> restore original setting.
+        // Exercise waveIn mic monitor start -> active -> pause offline -> restore.
         bool orig_clip_enabled = app->cfg_.clipping_detector_enabled;
         app->mic_monitor_->set_enabled(true);
         app->mic_monitor_->set_headset_online(true);
@@ -701,20 +971,34 @@ private:
         app->mic_monitor_->set_enabled(orig_clip_enabled);
         app->mic_monitor_->set_headset_online(st.status == tah::HeadsetStatus::Online);
 
-        // Verify close-to-tray hides window without exiting, and show restores it.
+        // Verify close-to-tray hides window without exiting.
         bool vis_initial = IsWindowVisible(app->hwnd_) != FALSE;
         PostMessageW(app->hwnd_, WM_CLOSE, 0, 0);
-        Sleep(250);
+        Sleep(220);
         bool hidden_on_close = (IsWindowVisible(app->hwnd_) == FALSE);
-        PostMessageW(app->hwnd_, kWmShowWindowReq, 0, 0);
-        Sleep(200);
+
+        // Verify single LMB click on tray (NOTIFYICON_VERSION_4 sends LBUTTONDOWN + LBUTTONUP + NIN_SELECT)
+        // opens the window ONCE and keeps it open (no double-toggle bug!).
+        PostMessageW(app->hwnd_, tah::kWmTrayIcon, 0, WM_LBUTTONDOWN);
+        PostMessageW(app->hwnd_, tah::kWmTrayIcon, 0, WM_LBUTTONUP);
+        PostMessageW(app->hwnd_, tah::kWmTrayIcon, 0, NIN_SELECT);
+        Sleep(220);
+        bool tray_single_click_opens = (IsWindowVisible(app->hwnd_) != FALSE);
+
+        // Verify second single LMB click hides it cleanly.
+        PostMessageW(app->hwnd_, tah::kWmTrayIcon, 0, WM_LBUTTONUP);
+        PostMessageW(app->hwnd_, tah::kWmTrayIcon, 0, NIN_SELECT);
+        Sleep(220);
+        bool tray_single_click_hides = (IsWindowVisible(app->hwnd_) == FALSE);
+
+        // Restore via tray single-click again.
+        PostMessageW(app->hwnd_, tah::kWmTrayIcon, 0, WM_LBUTTONUP);
+        Sleep(220);
         bool restored_ok = (IsWindowVisible(app->hwnd_) != FALSE);
 
-        // Trim idle pages to reflect steady-state resident footprint.
         EmptyWorkingSet(GetCurrentProcess());
         Sleep(100);
 
-        // Measure real process RAM usage via GetProcessMemoryInfo.
         PROCESS_MEMORY_COUNTERS_EX pmc = {};
         pmc.cb = sizeof(pmc);
         GetProcessMemoryInfo(
@@ -722,7 +1006,6 @@ private:
         double working_set_mb = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
         double private_mb = static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
 
-        // Build clean JSON report.
         std::string status_str =
             (st.status == tah::HeadsetStatus::Online)
                 ? "online"
@@ -754,6 +1037,8 @@ private:
             "  \"tray_initialized\": %s,\n"
             "  \"window_visible_initial\": %s,\n"
             "  \"window_hidden_on_close\": %s,\n"
+            "  \"tray_single_click_opens\": %s,\n"
+            "  \"tray_single_click_hides\": %s,\n"
             "  \"window_restored_from_tray\": %s,\n"
             "  \"working_set_mb\": %.2f,\n"
             "  \"private_bytes_mb\": %.2f\n"
@@ -778,6 +1063,8 @@ private:
             app->tray_.is_initialized() ? "true" : "false",
             vis_initial ? "true" : "false",
             hidden_on_close ? "true" : "false",
+            tray_single_click_opens ? "true" : "false",
+            tray_single_click_hides ? "true" : "false",
             restored_ok ? "true" : "false",
             working_set_mb,
             private_mb);
@@ -797,17 +1084,9 @@ private:
             CloseHandle(hf);
         }
 
-        // Also print to attached parent console if launched from CLI.
-        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
-            HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
-            if (h_out && h_out != INVALID_HANDLE_VALUE) {
-                DWORD written = 0;
-                WriteFile(h_out, buf, static_cast<DWORD>(std::strlen(buf)), &written, nullptr);
-            }
-            FreeConsole();
-        }
-
-        app->self_test_exit_code_.store(0);
+        bool all_ui_ok = tray_single_click_opens && tray_single_click_hides &&
+                         hidden_on_close && restored_ok;
+        app->self_test_exit_code_.store(all_ui_ok ? 0 : 2);
         PostMessageW(app->hwnd_, kWmSelfTestDone, 0, 0);
         return 0;
     }
@@ -839,6 +1118,123 @@ private:
                 build_all_controls();
                 return 0;
 
+            case WM_ERASEBKGND:
+                return 1;
+
+            case WM_PAINT: {
+                PAINTSTRUCT ps = {};
+                HDC hdc = BeginPaint(hwnd_, &ps);
+                paint_main_window(hdc);
+                EndPaint(hwnd_, &ps);
+                return 0;
+            }
+
+            case WM_CTLCOLORSTATIC:
+            case WM_CTLCOLORBTN: {
+                HDC hdc = reinterpret_cast<HDC>(wparam);
+                SetBkColor(hdc, tah::theme::kCardBg);
+                SetTextColor(hdc, tah::theme::kTextPrimary);
+                return reinterpret_cast<LRESULT>(card_brush_);
+            }
+
+            case WM_DRAWITEM: {
+                auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+                if (!dis || dis->CtlType != ODT_BUTTON) {
+                    break;
+                }
+                int id = static_cast<int>(dis->CtlID);
+                bool enabled = (dis->itemState & ODS_DISABLED) == 0;
+                bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+                bool focused = (dis->itemState & ODS_FOCUS) != 0;
+
+                if (id == kCtrlClipSwitch) {
+                    bool hov = hov_clip_sw_ && hov_clip_sw_->hovered;
+                    tah::draw_pill_switch(
+                        dis->hDC, dis->rcItem, cfg_.clipping_detector_enabled, enabled, hov, focused);
+                    return TRUE;
+                }
+                if (id == kCtrlAutostartSwitch) {
+                    bool hov = hov_autostart_sw_ && hov_autostart_sw_->hovered;
+                    tah::draw_pill_switch(
+                        dis->hDC, dis->rcItem, autostart_enabled_, enabled, hov, focused);
+                    return TRUE;
+                }
+
+                wchar_t text_buf[128] = {};
+                GetWindowTextW(dis->hwndItem, text_buf, static_cast<int>(sizeof(text_buf) / sizeof(text_buf[0])));
+                bool hovered = false;
+                bool active_accent = false;
+
+                if (id == kCtrlRefreshBtn) {
+                    hovered = hov_refresh_ && hov_refresh_->hovered;
+                } else if (id == kCtrlRestartDongleBtn) {
+                    hovered = hov_restart_ && hov_restart_->hovered;
+                } else if (id == kCtrlUsbPowerFixBtn) {
+                    hovered = hov_usbfix_ && hov_usbfix_->hovered;
+                } else if (id >= kCtrlEq1 && id <= kCtrlEq4) {
+                    int eq_idx = (id - kCtrlEq1) + 1;
+                    hovered = hov_eq_[eq_idx - 1] && hov_eq_[eq_idx - 1]->hovered;
+                    active_accent = (ui_state_.status == tah::HeadsetStatus::Online) &&
+                                    ui_state_.eq_preset.has_value() &&
+                                    (*ui_state_.eq_preset == eq_idx);
+                }
+
+                tah::draw_dark_button(
+                    dis->hDC,
+                    dis->rcItem,
+                    text_buf,
+                    font_ui_bold_,
+                    dpi_,
+                    enabled,
+                    hovered,
+                    pressed,
+                    active_accent,
+                    focused);
+                return TRUE;
+            }
+
+            case WM_NOTIFY: {
+                auto* hdr = reinterpret_cast<const NMHDR*>(lparam);
+                if (hdr && hdr->code == NM_CUSTOMDRAW &&
+                    (hdr->idFrom == kCtrlMicSlider || hdr->idFrom == kCtrlTonesSlider)) {
+                    auto* cd = reinterpret_cast<LPNMCUSTOMDRAW>(lparam);
+                    if (cd->dwDrawStage == CDDS_PREPAINT) {
+                        RECT client_rc = {};
+                        RECT channel_rc = {};
+                        RECT thumb_rc = {};
+                        GetClientRect(hdr->hwndFrom, &client_rc);
+                        SendMessageW(hdr->hwndFrom, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel_rc));
+                        SendMessageW(hdr->hwndFrom, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb_rc));
+
+                        bool enabled = IsWindowEnabled(hdr->hwndFrom) != FALSE;
+                        bool focused = (GetFocus() == hdr->hwndFrom);
+                        bool hovered = (hdr->idFrom == kCtrlMicSlider)
+                            ? (hov_mic_slider_ && hov_mic_slider_->hovered)
+                            : (hov_tones_slider_ && hov_tones_slider_->hovered);
+
+                        tah::draw_dark_trackbar(
+                            cd->hdc, client_rc, channel_rc, thumb_rc, enabled, hovered, focused, dpi_);
+                        return CDRF_SKIPDEFAULT;
+                    }
+                }
+                break;
+            }
+
+            case WM_LBUTTONUP: {
+                // Allow clicking the label row next to each pill switch for ergonomic toggling.
+                int px = static_cast<short>(LOWORD(lparam));
+                int py = static_cast<short>(HIWORD(lparam));
+                if (px >= sx(20) && px <= sx(362) && py >= sx(364) && py <= sx(398)) {
+                    toggle_clipping_detector();
+                    return 0;
+                }
+                if (px >= sx(20) && px <= sx(362) && py >= sx(518) && py <= sx(556)) {
+                    toggle_autostart();
+                    return 0;
+                }
+                break;
+            }
+
             case WM_CLOSE:
                 if (!quitting_.load()) {
                     hide_window();
@@ -869,7 +1265,8 @@ private:
             case kWmStateUpdated: {
                 if (wparam == 1) {
                     EnableWindow(btn_refresh_, TRUE);
-                    set_notice(L"Дані гарнітури оновлено.");
+                    InvalidateRect(btn_refresh_, nullptr, FALSE);
+                    set_notice(L"Дані гарнітури оновлено.", NoticeKind::Info);
                     return 0;
                 }
                 std::unique_ptr<tah::HeadsetState> st(reinterpret_cast<tah::HeadsetState*>(lparam));
@@ -882,11 +1279,11 @@ private:
             case kWmMicStatusUpdated: {
                 std::unique_ptr<tah::MicMonitorStatus> st(reinterpret_cast<tah::MicMonitorStatus*>(lparam));
                 if (st) {
-                    std::wstring short_lbl = st->state_label;
-                    if (st->state == tah::MicMonitorState::PausedOffline) {
-                        short_lbl = L"Пауза (Offline)";
-                    }
-                    SetWindowTextW(lbl_clip_status_, short_lbl.c_str());
+                    clip_state_ = st->state;
+                    clip_status_label_ = (st->state == tah::MicMonitorState::PausedOffline)
+                        ? L"Пауза (Offline)"
+                        : st->state_label;
+                    repaint_window();
                 }
                 return 0;
             }
@@ -895,7 +1292,7 @@ private:
                 std::unique_ptr<tah::ClippingEvent> ev(reinterpret_cast<tah::ClippingEvent*>(lparam));
                 if (ev) {
                     tray_.show_notification(ev->title, ev->message, true);
-                    set_notice(ev->message);
+                    set_notice(ev->message, NoticeKind::Warn);
                 }
                 return 0;
             }
@@ -905,8 +1302,13 @@ private:
                 usb_action_busy_.store(false);
                 EnableWindow(btn_restart_dongle_, TRUE);
                 EnableWindow(btn_usb_fix_, TRUE);
+                InvalidateRect(btn_restart_dongle_, nullptr, FALSE);
+                InvalidateRect(btn_usb_fix_, nullptr, FALSE);
                 if (done) {
-                    set_notice(done->result.message);
+                    NoticeKind kind = done->result.ok
+                        ? NoticeKind::Success
+                        : (done->result.cancelled ? NoticeKind::Warn : NoticeKind::Error);
+                    set_notice(done->result.message, kind);
                     if (done->is_restart) {
                         if (done->result.ok || (done->from_tray && !done->result.cancelled)) {
                             tray_.show_notification(
@@ -920,10 +1322,16 @@ private:
             }
 
             case tah::kWmTrayIcon: {
+                // Strictly handle single WM_LBUTTONUP with debounce (ignore LBUTTONDOWN,
+                // LBUTTONDBLCLK, and duplicate NOTIFYICON_VERSION_4 NIN_SELECT).
                 UINT evt = LOWORD(lparam);
-                if (evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK || evt == NIN_SELECT) {
-                    toggle_window();
-                } else if (evt == WM_RBUTTONUP || evt == WM_CONTEXTMENU) {
+                if (evt == WM_LBUTTONUP) {
+                    ULONGLONG now = GetTickCount64();
+                    if (now - last_tray_toggle_ms_ >= kTrayClickDebounceMs) {
+                        last_tray_toggle_ms_ = now;
+                        toggle_window();
+                    }
+                } else if (evt == WM_RBUTTONUP) {
                     bool visible = (IsWindowVisible(hwnd_) != FALSE) && (IsIconic(hwnd_) == FALSE);
                     tray_.show_context_menu(hwnd_, ui_state_, visible);
                 }
@@ -937,17 +1345,19 @@ private:
                 HWND src = reinterpret_cast<HWND>(lparam);
                 if (src == sld_mic_) {
                     int pos = static_cast<int>(SendMessageW(sld_mic_, TBM_GETPOS, 0, 0));
-                    std::wstring t = L"Mic Monitor (0–31): " + std::to_wstring(pos);
-                    SetWindowTextW(lbl_mic_, t.c_str());
+                    display_mic_val_ = pos;
                     mic_interact_until_ = GetTickCount64() + 1500;
                     pending_mic_val_ = pos;
+                    InvalidateRect(sld_mic_, nullptr, FALSE);
+                    repaint_window();
                     SetTimer(hwnd_, kTimerDebounceMic, kDebounceMs, nullptr);
                 } else if (src == sld_tones_) {
                     int pos = static_cast<int>(SendMessageW(sld_tones_, TBM_GETPOS, 0, 0));
-                    std::wstring t = L"Гучність сигналів / Tones (0–15): " + std::to_wstring(pos);
-                    SetWindowTextW(lbl_tones_, t.c_str());
+                    display_tones_val_ = pos;
                     tones_interact_until_ = GetTickCount64() + 1500;
                     pending_tones_val_ = pos;
+                    InvalidateRect(sld_tones_, nullptr, FALSE);
+                    repaint_window();
                     SetTimer(hwnd_, kTimerDebounceTones, kDebounceMs, nullptr);
                 }
                 return 0;
@@ -977,6 +1387,8 @@ private:
                 }
                 if (id >= tah::kTrayCmdEq1 && id <= tah::kTrayCmdEq4) {
                     int eq = static_cast<int>(id - tah::kTrayCmdEq1) + 1;
+                    ui_state_.eq_preset = eq;
+                    for (HWND b : btn_eq_) InvalidateRect(b, nullptr, FALSE);
                     trigger_hid_write(3, eq);
                     return 0;
                 }
@@ -994,7 +1406,7 @@ private:
                     return 0;
                 }
 
-                // Main window button/checkbox clicks
+                // Main window owner-drawn button / pill switch clicks
                 if (code == BN_CLICKED && !updating_controls_) {
                     switch (id) {
                         case kCtrlRefreshBtn:
@@ -1004,33 +1416,24 @@ private:
                         case kCtrlEq2:
                         case kCtrlEq3:
                         case kCtrlEq4: {
-                            int eq = (id - kCtrlEq1) + 1;
+                            int eq = static_cast<int>(id - kCtrlEq1) + 1;
+                            ui_state_.eq_preset = eq;
+                            for (HWND b : btn_eq_) InvalidateRect(b, nullptr, FALSE);
                             trigger_hid_write(3, eq);
                             return 0;
                         }
-                        case kCtrlClipCheck: {
-                            bool checked = (SendMessageW(chk_clip_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                            cfg_.clipping_detector_enabled = checked;
-                            tah::save_config(cfg_, ini_path_);
-                            auto st = mic_monitor_->set_enabled(checked);
-                            std::wstring short_lbl = (st.state == tah::MicMonitorState::PausedOffline)
-                                ? L"Пауза (Offline)"
-                                : st.state_label;
-                            SetWindowTextW(lbl_clip_status_, short_lbl.c_str());
+                        case kCtrlClipSwitch:
+                            toggle_clipping_detector();
                             return 0;
-                        }
                         case kCtrlRestartDongleBtn:
                             trigger_restart_dongle(false);
                             return 0;
                         case kCtrlUsbPowerFixBtn:
                             trigger_usb_power_fix();
                             return 0;
-                        case kCtrlAutostartCheck: {
-                            bool checked = (SendMessageW(chk_autostart_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                            bool actual = tah::set_autostart_enabled(checked);
-                            SendMessageW(chk_autostart_, BM_SETCHECK, actual ? BST_CHECKED : BST_UNCHECKED, 0);
+                        case kCtrlAutostartSwitch:
+                            toggle_autostart();
                             return 0;
-                        }
                         default:
                             break;
                     }
@@ -1063,25 +1466,30 @@ private:
     int dpi_ = 96;
     UINT wm_taskbar_created_ = 0;
 
-    HFONT ui_font_ = nullptr;
-    HFONT bold_font_ = nullptr;
+    HFONT font_hero_ = nullptr;
+    HFONT font_title_ = nullptr;
+    HFONT font_ui_ = nullptr;
+    HFONT font_ui_bold_ = nullptr;
+    HFONT font_small_ = nullptr;
+    HBRUSH card_brush_ = nullptr;
 
-    HWND lbl_status_ = nullptr;
     HWND btn_refresh_ = nullptr;
-    HWND lbl_battery_ = nullptr;
-    HWND pb_battery_ = nullptr;
-    HWND lbl_fw_ = nullptr;
-    HWND lbl_mic_ = nullptr;
     HWND sld_mic_ = nullptr;
-    HWND lbl_tones_ = nullptr;
     HWND sld_tones_ = nullptr;
     HWND btn_eq_[4] = {};
-    HWND chk_clip_ = nullptr;
-    HWND lbl_clip_status_ = nullptr;
+    HWND sw_clip_ = nullptr;
     HWND btn_restart_dongle_ = nullptr;
     HWND btn_usb_fix_ = nullptr;
-    HWND lbl_notice_ = nullptr;
-    HWND chk_autostart_ = nullptr;
+    HWND sw_autostart_ = nullptr;
+
+    HoverSubclassState* hov_refresh_ = nullptr;
+    HoverSubclassState* hov_mic_slider_ = nullptr;
+    HoverSubclassState* hov_tones_slider_ = nullptr;
+    HoverSubclassState* hov_eq_[4] = {};
+    HoverSubclassState* hov_clip_sw_ = nullptr;
+    HoverSubclassState* hov_restart_ = nullptr;
+    HoverSubclassState* hov_usbfix_ = nullptr;
+    HoverSubclassState* hov_autostart_sw_ = nullptr;
 
     bool self_test_ = false;
     int self_test_timeout_sec_ = 12;
@@ -1090,8 +1498,17 @@ private:
     std::wstring app_data_dir_;
     std::wstring ini_path_;
     tah::AppConfig cfg_;
+    bool autostart_enabled_ = false;
     tah::HeadsetState ui_state_;
+    std::optional<int> display_mic_val_;
+    std::optional<int> display_tones_val_;
+    tah::MicMonitorState clip_state_ = tah::MicMonitorState::Disabled;
+    std::wstring clip_status_label_;
+    std::wstring notice_text_ = L"Готово.";
+    NoticeKind notice_kind_ = NoticeKind::Info;
+
     bool updating_controls_ = false;
+    ULONGLONG last_tray_toggle_ms_ = 0;
     ULONGLONG mic_interact_until_ = 0;
     ULONGLONG tones_interact_until_ = 0;
     int pending_mic_val_ = 16;
@@ -1143,7 +1560,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         LocalFree(argv);
     }
 
-    // Named per-desktop single-instance mutex.
     HANDLE h_mutex = nullptr;
     if (!self_test) {
         std::wstring mutex_name = L"Local\\TurtleAudioHubLight_Mutex_" + get_current_desktop_tag();

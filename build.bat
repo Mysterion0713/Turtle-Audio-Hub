@@ -39,6 +39,7 @@ echo [2/2] Building standalone TAH_Light.exe...
     -Wl,--gc-sections ^
     src\main.cpp ^
     src\config.cpp ^
+    src\dark_ui.cpp ^
     src\gip_unlocker.cpp ^
     src\hid_client.cpp ^
     src\mic_monitor.cpp ^
@@ -46,7 +47,7 @@ echo [2/2] Building standalone TAH_Light.exe...
     src\usb_tools.cpp ^
     build_light\resource.o ^
     -o TAH_Light.exe ^
-    -lcomctl32 -lshell32 -ladvapi32 -lole32 -lhid -lsetupapi -lwinmm -lcfgmgr32 -lpsapi -lgdi32 -luser32
+    -lcomctl32 -ldwmapi -lshell32 -ladvapi32 -lole32 -lhid -lsetupapi -lwinmm -lcfgmgr32 -lpsapi -lgdi32 -luser32
 
 if errorlevel 1 exit /b 1
 
