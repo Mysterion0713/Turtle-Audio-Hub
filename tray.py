@@ -186,10 +186,12 @@ class TrayManager:
         on_toggle_window: Callable[[], None],
         on_refresh: Callable[[], None],
         on_exit: Callable[[], None],
+        on_restart_dongle: Optional[Callable[[], None]] = None,
     ) -> None:
         self._on_toggle_window = on_toggle_window
         self._on_refresh = on_refresh
         self._on_exit = on_exit
+        self._on_restart_dongle = on_restart_dongle
         self._notifier = BatteryNotifier()
         self._stop_lock = threading.Lock()
         self._stopped = False
@@ -198,6 +200,7 @@ class TrayManager:
         menu = pystray.Menu(
             pystray.MenuItem("Показати / Сховати", self._handle_toggle, default=True),
             pystray.MenuItem("Оновити", self._handle_refresh),
+            pystray.MenuItem("Перезапустити донгл", self._handle_restart_dongle),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Вихід", self._handle_exit),
         )
@@ -252,6 +255,14 @@ class TrayManager:
 
     def _handle_refresh(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
         threading.Thread(target=self._on_refresh, daemon=True).start()
+
+    def _handle_restart_dongle(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        if self._on_restart_dongle is not None:
+            threading.Thread(
+                target=self._on_restart_dongle,
+                name="TAH-TrayUsbReset",
+                daemon=True,
+            ).start()
 
     def _handle_exit(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
         # Dispatch shutdown outside pystray's WndProc thread so WM_STOP and NIM_DELETE pump cleanly.

@@ -19,6 +19,9 @@ class TestTrayIconsAndNotifier(unittest.TestCase):
             "main.py",
             "hid_client.py",
             "autostart.py",
+            "config.py",
+            "mic_monitor.py",
+            "usb_tools.py",
             "requirements.txt",
         ]
         for rel in checked_files:

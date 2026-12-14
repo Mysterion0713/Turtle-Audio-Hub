@@ -23,6 +23,10 @@
   - **EQ Preset (`1–4`)** — перемикання еквалайзера (`1: Signature Sound`, `2: Bass Boost`, `3: Bass + Treble`, `4: Vocal Boost`; службовий індекс `0` заблоковано).
 - **Читання версій прошивок** USB-передавача (донгла) та самої гарнітури.
 - **Автозапуск із Windows** в один клік (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+- **Профілактика та лікування бага мікрофона («кліпінг / 415 база» на `VID_10F5&PID_004C`)**:
+  - **Фоновий детектор кліпінгу мікрофона** (тумблер в UI зі збереженням у `%LOCALAPPDATA%\TurtleAudioHub\config.json`): легке захоплення в Shared Mode (`48000 Hz` / `16000 Hz`, 16-bit mono) через нативний WinAPI `winmm.dll` (`waveIn*`) — не блокує мікрофон у Discord, Google Meet чи Telegram. Спрацьовує при безперервному кліпінгу `>= 1.6 с` (`RMS > -12 dBFS` і частка семплів `|sample| >= 31100` перевищує `1.0%`), надсилає нативне сповіщення з cooldown `45 с`, автоматично призупиняється при Offline гарнітури та перепідключається після USB-ресету.
+  - **«Перезапустити донгл»** (кнопка в UI та пункт меню трею): знаходить строго батьківський композитний USB-вузол `USB\VID_10F5&PID_004C` / `PID_004B` (без `&MI_*` / `&IGA_*` / `HID\*`), виконує `pnputil /restart-device` із запитом UAC лише за натисканням користувача та підказує підняти/опустити штангу мікрофона.
+  - **«Вимкнути енергозбереження USB (фікс Windows)»**: за кліком користувача (UAC) вимикає *USB Selective Suspend* (AC/DC) через `powercfg` і забороняє енергозбереження в реєстрі (`SelectiveSuspendEnabled = 0`, `EnhancedPowerManagementEnabled = 0`) для вузлів `VID_10F5`.
 - **Автоматичне пробудження Xbox GIP донгла (`10F5:004C`)**: нативне перемикання передавача з режиму Xbox GIP (`dc1-controller.inf`) у режим `USB\COMPOSITE` (`HID 0xFF13`) через WinRT `Windows.Gaming.Input.Custom` (GIP-інтерфейс `{C91E76C0-1C6E-450B-8B33-5DB3947F6416}`, команда `0x1B`, payload `01 02 03 04 09`) без потреби запускати офіційний софт.
 - **Безпечний HID-транспорт**: короткочасне відкриття пристрою лише на час транзакції з `threading.Lock()`, стійкість до сну Windows та гарячого перепідключення донгла. Кеш WebView2 ізольовано в `%LOCALAPPDATA%\TurtleAudioHub\webview2`.
 
@@ -92,6 +96,10 @@ python -m PyInstaller --noconfirm --clean --onedir --noconsole --name TurtleAudi
   - **EQ Presets (`1–4`)**: `1: Signature Sound`, `2: Bass Boost`, `3: Bass + Treble`, `4: Vocal Boost` (index `0` is invalid/reserved and blocked)
 - **Dongle & Headset Firmware Version Readout**.
 - **Start with Windows** toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+- **Microphone Clipping Prevention & Recovery (`VID_10F5&PID_004C`)**:
+  - **Background Microphone Clipping Detector** (persisted UI toggle in `%LOCALAPPDATA%\TurtleAudioHub\config.json`): lightweight Shared-Mode capture (`48000 Hz` / `16000 Hz`, 16-bit mono) via native WinAPI `winmm.dll` (`waveIn*`) without locking the mic for Discord, Google Meet, or Telegram. Triggers a native tray notification (45s cooldown) on continuous `>= 1.6s` clipping (`RMS > -12 dBFS` and `> 1.0%` samples with `|sample| >= 31100`), pauses automatically when the headset goes Offline, and reconnects cleanly after a USB dongle reset.
+  - **Restart USB Dongle** (UI button & tray menu item): strictly targets the parent composite USB node `USB\VID_10F5&PID_004C` / `PID_004B` (excluding `&MI_*`, `&IGA_*`, and `HID\*`), restarts it via `pnputil /restart-device` (UAC prompted only on click), and automatically resumes HID polling.
+  - **Disable USB Power Saving (Windows Fix)**: on explicit click (UAC), disables USB Selective Suspend (AC/DC) via `powercfg` and clears `SelectiveSuspendEnabled` / `EnhancedPowerManagementEnabled` for `VID_10F5` registry nodes.
 - **Automatic Xbox GIP Dongle Wakeup (`10F5:004C`)**: natively switches the Xbox transmitter from Xbox GIP (`dc1-controller.inf`) into `USB\COMPOSITE` (`HID 0xFF13`) via WinRT `Windows.Gaming.Input.Custom` (`{C91E76C0-1C6E-450B-8B33-5DB3947F6416}`, command `0x1B`, payload `01 02 03 04 09`) after hot-plugging or PC reboot without running official software.
 - **Resilient Thread-Safe HID Layer**: short-lived per-transaction HID handles guarded by `threading.Lock()` and `try/finally`, surviving Windows sleep/wake cycles and dongle hot-plugging. WebView2 storage is isolated in `%LOCALAPPDATA%\TurtleAudioHub\webview2`.
 

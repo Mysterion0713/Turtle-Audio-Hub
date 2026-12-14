@@ -36,7 +36,8 @@
     html, body {
       width: 100%;
       height: 100%;
-      overflow: hidden;
+      overflow-x: hidden;
+      overflow-y: auto;
       background-color: var(--bg-base);
       background-image: radial-gradient(circle at 50% -15%, rgba(34, 197, 94, 0.11), transparent 58%);
       color: var(--text-primary);
@@ -46,12 +47,12 @@
     }
 
     .app-shell {
-      height: 100vh;
+      min-height: 100vh;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      gap: 10px;
-      padding: 12px 14px;
+      gap: 8px;
+      padding: 10px 12px;
     }
 
     /* Cards */
@@ -59,7 +60,7 @@
       background: var(--bg-card);
       border: 1px solid var(--border-subtle);
       border-radius: var(--radius-lg);
-      padding: 12px 14px;
+      padding: 10px 13px;
       box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
     }
 
@@ -441,6 +442,162 @@
       transform: translateX(18px);
       background-color: #052e16;
     }
+
+    /* Mic Protection & USB Tools Card */
+    .tools-card {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .tools-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .tools-header .section-title {
+      margin-bottom: 0;
+    }
+
+    .mic-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .mic-badge.monitoring {
+      color: #dcfce7;
+      background: rgba(34, 197, 94, 0.14);
+      border-color: rgba(34, 197, 94, 0.35);
+    }
+
+    .mic-badge.paused_offline,
+    .mic-badge.reconnecting,
+    .mic-badge.searching {
+      color: #fef08a;
+      background: rgba(250, 204, 21, 0.12);
+      border-color: rgba(250, 204, 21, 0.32);
+    }
+
+    .tool-toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+    }
+
+    .tool-toggle-text {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .tool-toggle-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .tool-toggle-sub {
+      font-size: 10.5px;
+      color: var(--text-muted);
+    }
+
+    .tool-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .btn-tool {
+      width: 100%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 10px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+    }
+
+    .btn-tool:hover:not(:disabled) {
+      background: #2b374b;
+      border-color: rgba(255, 255, 255, 0.16);
+    }
+
+    .btn-tool:active:not(:disabled) {
+      transform: scale(0.985);
+    }
+
+    .btn-tool:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    .btn-tool.warn-accent {
+      border-color: rgba(250, 204, 21, 0.25);
+      background: rgba(250, 204, 21, 0.08);
+      color: #fef9c3;
+    }
+
+    .btn-tool.warn-accent:hover:not(:disabled) {
+      background: rgba(250, 204, 21, 0.16);
+      border-color: rgba(250, 204, 21, 0.42);
+    }
+
+    .btn-tool svg {
+      width: 13px;
+      height: 13px;
+      flex-shrink: 0;
+    }
+
+    .action-notice {
+      display: none;
+      padding: 7px 9px;
+      border-radius: var(--radius-md);
+      font-size: 11px;
+      line-height: 1.35;
+      border: 1px solid var(--border-subtle);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text-secondary);
+    }
+
+    .action-notice.visible {
+      display: block;
+    }
+
+    .action-notice.success {
+      color: #dcfce7;
+      background: rgba(34, 197, 94, 0.12);
+      border-color: rgba(34, 197, 94, 0.35);
+    }
+
+    .action-notice.warn {
+      color: #fef08a;
+      background: rgba(250, 204, 21, 0.12);
+      border-color: rgba(250, 204, 21, 0.35);
+    }
+
+    .action-notice.error {
+      color: #fecaca;
+      background: rgba(239, 68, 68, 0.13);
+      border-color: rgba(239, 68, 68, 0.38);
+    }
   </style>
 </head>
 <body>
@@ -518,6 +675,44 @@
       </div>
     </section>
 
+    <!-- Mic Protection & USB Tools Card -->
+    <section class="card tools-card">
+      <div class="tools-header">
+        <div class="section-title">Захист мікрофона та USB</div>
+        <span id="micStatusPill" class="mic-badge">Вимкнено</span>
+      </div>
+
+      <label class="tool-toggle-row" for="clippingToggle">
+        <span class="tool-toggle-text">
+          <span class="tool-toggle-title">Детектор кліпінгу мікрофона</span>
+          <span class="tool-toggle-sub">Shared Mode • пауза при Offline</span>
+        </span>
+        <span class="switch">
+          <input id="clippingToggle" type="checkbox" />
+          <span class="switch-track"></span>
+        </span>
+      </label>
+
+      <div class="tool-actions">
+        <button id="restartDongleBtn" class="btn-tool warn-accent" type="button" title="Перезапустити батьківський USB-вузол донгла (UAC)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+            <path d="M3 3v5h5" />
+          </svg>
+          <span>Перезапустити донгл</span>
+        </button>
+
+        <button id="usbPowerFixBtn" class="btn-tool" type="button" title="Вимкнути USB Selective Suspend та енергозбереження VID_10F5 (UAC)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" />
+          </svg>
+          <span>Вимкнути енергозбереження USB (фікс Windows)</span>
+        </button>
+      </div>
+
+      <div id="actionNotice" class="action-notice" role="status"></div>
+    </section>
+
     <!-- Footer Card -->
     <footer class="card footer-card">
       <div class="fw-row">
@@ -559,10 +754,39 @@
       const headsetFw = document.getElementById("headsetFw");
       const autostartToggle = document.getElementById("autostartToggle");
 
+      const clippingToggle = document.getElementById("clippingToggle");
+      const micStatusPill = document.getElementById("micStatusPill");
+      const restartDongleBtn = document.getElementById("restartDongleBtn");
+      const usbPowerFixBtn = document.getElementById("usbPowerFixBtn");
+      const actionNotice = document.getElementById("actionNotice");
+
       let micDebounceTimer = null;
       let tonesDebounceTimer = null;
       let micInteractionUntil = 0;
       let tonesInteractionUntil = 0;
+      let noticeHideTimer = null;
+
+      function applyMicMonitorStatus(ms) {
+        if (!ms) return;
+        if (typeof ms.enabled === "boolean") {
+          clippingToggle.checked = ms.enabled;
+        }
+        const st = ms.state || "disabled";
+        micStatusPill.className = `mic-badge ${st}`;
+        micStatusPill.textContent = ms.state_label || (ms.enabled ? "Активний" : "Вимкнено");
+      }
+
+      function showNotice(level, message, autoHideMs) {
+        if (!message) return;
+        actionNotice.className = `action-notice visible ${level || "info"}`;
+        actionNotice.textContent = message;
+        if (noticeHideTimer) clearTimeout(noticeHideTimer);
+        if (autoHideMs && autoHideMs > 0) {
+          noticeHideTimer = setTimeout(() => {
+            actionNotice.classList.remove("visible");
+          }, autoHideMs);
+        }
+      }
 
       function paintRangeProgress(slider) {
         const min = Number(slider.min) || 0;
@@ -670,11 +894,25 @@
         if (typeof payload.autostart === "boolean") {
           autostartToggle.checked = payload.autostart;
         }
+
+        if (payload.mic_monitor_status) {
+          applyMicMonitorStatus(payload.mic_monitor_status);
+        }
       }
 
-      // Expose state push handler for Python background thread
+      // Expose state push handlers for Python background threads
       window.__onBackendState = function (payload) {
         applyState(payload);
+      };
+
+      window.__onMicMonitorState = function (ms) {
+        applyMicMonitorStatus(ms);
+      };
+
+      window.__onBackendNotice = function (notice) {
+        if (notice && notice.message) {
+          showNotice(notice.level || "info", notice.message, 14000);
+        }
       };
 
       async function triggerRefresh() {
@@ -758,6 +996,68 @@
           } catch (err) {
             console.error("set_autostart failed:", err);
           }
+        }
+      });
+
+      // Microphone clipping detector toggle
+      clippingToggle.addEventListener("change", async () => {
+        const desired = clippingToggle.checked;
+        if (window.pywebview && window.pywebview.api) {
+          try {
+            const ms = await window.pywebview.api.set_clipping_detector(desired);
+            applyMicMonitorStatus(ms);
+          } catch (err) {
+            console.error("set_clipping_detector failed:", err);
+            clippingToggle.checked = !desired;
+          }
+        }
+      });
+
+      // USB Dongle Restart button
+      restartDongleBtn.addEventListener("click", async () => {
+        if (!window.pywebview || !window.pywebview.api) return;
+        restartDongleBtn.disabled = true;
+        usbPowerFixBtn.disabled = true;
+        showNotice("info", "Запит перезапуску USB-донгла…", 0);
+        try {
+          const res = await window.pywebview.api.restart_dongle();
+          if (res && res.ok) {
+            showNotice("success", res.message, 15000);
+          } else if (res && res.cancelled) {
+            showNotice("warn", res.message, 8000);
+          } else {
+            showNotice("error", (res && res.message) || "Помилка перезапуску донгла.", 12000);
+          }
+        } catch (err) {
+          console.error("restart_dongle failed:", err);
+          showNotice("error", "Помилка виклику перезапуску донгла.", 10000);
+        } finally {
+          restartDongleBtn.disabled = false;
+          usbPowerFixBtn.disabled = false;
+        }
+      });
+
+      // Windows USB Power Saving Fix button
+      usbPowerFixBtn.addEventListener("click", async () => {
+        if (!window.pywebview || !window.pywebview.api) return;
+        usbPowerFixBtn.disabled = true;
+        restartDongleBtn.disabled = true;
+        showNotice("info", "Застосування фіксу енергозбереження USB…", 0);
+        try {
+          const res = await window.pywebview.api.disable_usb_power_saving();
+          if (res && res.ok) {
+            showNotice("success", res.message, 15000);
+          } else if (res && res.cancelled) {
+            showNotice("warn", res.message, 8000);
+          } else {
+            showNotice("error", (res && res.message) || "Помилка застосування фіксу USB.", 12000);
+          }
+        } catch (err) {
+          console.error("disable_usb_power_saving failed:", err);
+          showNotice("error", "Помилка виклику фіксу енергозбереження USB.", 10000);
+        } finally {
+          usbPowerFixBtn.disabled = false;
+          restartDongleBtn.disabled = false;
         }
       });
 

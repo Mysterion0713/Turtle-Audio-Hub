@@ -80,8 +80,16 @@ def _install_crash_hook() -> None:
 _install_crash_hook()
 
 from autostart import is_autostart_enabled, set_autostart_enabled  # noqa: E402
+from config import get_config_path, get_setting, set_setting  # noqa: E402
 from hid_client import HeadsetState, TurtleHidClient  # noqa: E402
+from mic_monitor import MicClippingMonitor  # noqa: E402
 from tray import APP_TITLE, TrayManager, ensure_app_ico  # noqa: E402
+from usb_tools import (  # noqa: E402
+    disable_usb_power_saving,
+    find_parent_dongle_instance_id,
+    restart_dongle,
+    run_elevated_power_fix_cli,
+)
 import webview  # noqa: E402
 
 POLL_INTERVAL_ONLINE_SEC = 60.0
@@ -246,6 +254,15 @@ class HubApi:
     def set_autostart(self, enabled: bool) -> bool:
         return set_autostart_enabled(bool(enabled))
 
+    def set_clipping_detector(self, enabled: bool) -> dict[str, Any]:
+        return self._controller.set_clipping_detector(bool(enabled))
+
+    def restart_dongle(self) -> dict[str, Any]:
+        return self._controller.restart_dongle_action(from_tray=False)
+
+    def disable_usb_power_saving(self) -> dict[str, Any]:
+        return self._controller.disable_usb_power_saving_action()
+
 
 class AppController:
     """Coordinates HID polling, PyWebView window lifecycle, and detached system tray icon."""
@@ -254,7 +271,17 @@ class AppController:
         self._stop_event = threading.Event()
         self._wake_poll_event = threading.Event()
         self._poll_lock = threading.Lock()
+        self._action_lock = threading.Lock()
+        self._config_path = get_config_path(APP_DATA_DIR)
         self.hid_client = TurtleHidClient(on_gip_reconnected=self._on_gip_reconnected)
+        clipping_enabled = bool(
+            get_setting("clipping_detector_enabled", False, path=self._config_path)
+        )
+        self.mic_monitor = MicClippingMonitor(
+            enabled=clipping_enabled,
+            on_clipping=self._on_mic_clipping,
+            on_state_change=self._on_mic_state_change,
+        )
         self.api = HubApi(self)
         self.window: Optional[webview.Window] = None
         self.tray: Optional[TrayManager] = None
@@ -270,9 +297,106 @@ class AppController:
         """Immediately wake background poller when a hot-plugged Xbox GIP dongle switches to HID."""
         self._wake_poll_event.set()
 
+    def _on_mic_clipping(self, event_data: dict[str, Any]) -> None:
+        """Notify user via native tray notification and UI banner when mic clipping persists."""
+        title = str(event_data.get("title", "Виявлено кліпінг мікрофона"))
+        message = str(event_data.get("message", ""))
+        if self.tray is not None and message:
+            self.tray.notify(title, message)
+        self._push_notice_to_webview("warn", message)
+
+    def _on_mic_state_change(self, mic_status: dict[str, Any]) -> None:
+        """Push live microphone monitor status badge updates to the WebView UI."""
+        if self._is_quitting or not self._webview_loaded or self.window is None:
+            return
+        try:
+            encoded = json.dumps(mic_status, ensure_ascii=False)
+            self.window.evaluate_js(
+                f"window.__onMicMonitorState && window.__onMicMonitorState({encoded});"
+            )
+        except Exception:
+            pass
+
+    def _push_notice_to_webview(self, level: str, message: str) -> None:
+        if self._is_quitting or not self._webview_loaded or self.window is None or not message:
+            return
+        try:
+            encoded = json.dumps({"level": level, "message": message}, ensure_ascii=False)
+            self.window.evaluate_js(
+                f"window.__onBackendNotice && window.__onBackendNotice({encoded});"
+            )
+        except Exception:
+            pass
+
+    def set_clipping_detector(self, enabled: bool) -> dict[str, Any]:
+        """Persist clipping detector toggle and start/stop Shared-Mode monitoring."""
+        desired = bool(enabled)
+        set_setting("clipping_detector_enabled", desired, path=self._config_path)
+        return self.mic_monitor.set_enabled(desired)
+
+    def restart_dongle_action(self, from_tray: bool = False) -> dict[str, Any]:
+        """Safely restart the parent USB dongle node while pausing mic capture and refreshing HID."""
+        if not self._action_lock.acquire(blocking=False):
+            return {
+                "ok": False,
+                "cancelled": False,
+                "message": "Операція з USB вже виконується. Зачекайте кілька секунд.",
+            }
+        try:
+            self.mic_monitor.pause_for_reset(6.0)
+            self.hid_client.reset_connection()
+            result = restart_dongle()
+
+            if result.get("ok"):
+                msg = str(result.get("message", ""))
+                if self.tray is not None and msg:
+                    self.tray.notify("Перезапуск USB-донгла", msg)
+                self._push_notice_to_webview("success", msg)
+
+                def _delayed_reconnect() -> None:
+                    time.sleep(2.8)
+                    if not self._is_quitting:
+                        self._wake_poll_event.set()
+                        self.refresh_now(force_full=True)
+
+                threading.Thread(
+                    target=_delayed_reconnect,
+                    name="TAH-PostResetRefresh",
+                    daemon=True,
+                ).start()
+            else:
+                self.mic_monitor.pause_for_reset(0.5)
+                msg = str(result.get("message", ""))
+                level = "warn" if result.get("cancelled") else "error"
+                if from_tray and self.tray is not None and msg and not result.get("cancelled"):
+                    self.tray.notify("Перезапуск USB-донгла", msg)
+                self._push_notice_to_webview(level, msg)
+
+            return result
+        finally:
+            self._action_lock.release()
+
+    def disable_usb_power_saving_action(self) -> dict[str, Any]:
+        """Disable Windows USB Selective Suspend and VID_10F5 power saving on explicit click."""
+        if not self._action_lock.acquire(blocking=False):
+            return {
+                "ok": False,
+                "cancelled": False,
+                "message": "Операція з USB вже виконується. Зачекайте кілька секунд.",
+            }
+        try:
+            result = disable_usb_power_saving(
+                app_data_dir=APP_DATA_DIR,
+                entry_script_path=os.path.abspath(__file__),
+            )
+            return result
+        finally:
+            self._action_lock.release()
+
     def build_payload(self, state: HeadsetState) -> dict[str, Any]:
         payload = state.to_dict()
         payload["autostart"] = is_autostart_enabled()
+        payload["mic_monitor_status"] = self.mic_monitor.get_status()
         return payload
 
     def get_ui_payload(self, poll_if_needed: bool = False) -> dict[str, Any]:
@@ -298,6 +422,7 @@ class AppController:
         with self._poll_lock:
             state = self.hid_client.poll_state(force_full=force_full)
             self._has_polled_once = True
+            self.mic_monitor.set_headset_online(state.status == "online")
 
             if self.tray is not None:
                 self.tray.update_status(
@@ -406,6 +531,7 @@ class AppController:
         self._is_quitting = True
         self._stop_event.set()
         self._wake_poll_event.set()
+        self.mic_monitor.stop()
 
         if self.tray is not None:
             self.tray.stop()
@@ -444,6 +570,8 @@ class AppController:
             cached = self.hid_client.get_cached_state()
             result["hid_state"] = cached.to_dict()
             result["gip_diagnostics"] = self.hid_client._gip_unlocker.get_diagnostics()
+            result["mic_monitor_status"] = self.mic_monitor.get_status()
+            result["parent_dongle_instance_id"] = find_parent_dongle_instance_id()
 
             if self.window is not None and self._webview_loaded:
                 result["dom_status"] = self.window.evaluate_js(
@@ -498,15 +626,16 @@ class AppController:
             on_toggle_window=self.toggle_window,
             on_refresh=lambda: self.refresh_now(force_full=True),
             on_exit=self.quit_app,
+            on_restart_dongle=lambda: self.restart_dongle_action(from_tray=True),
         )
 
         self.window = webview.create_window(
             title=APP_TITLE,
             html=ui_html,
             js_api=self.api,
-            width=386,
-            height=548,
-            min_size=(360, 520),
+            width=396,
+            height=730,
+            min_size=(370, 680),
             resizable=False,
             background_color="#0F141C",
             text_select=False,
@@ -519,6 +648,7 @@ class AppController:
 
         # Start pystray detached BEFORE entering webview.start() main loop.
         self.tray.start_detached()
+        self.mic_monitor.start()
 
         if guard is not None:
             guard.start_wakeup_listener(self.show_window)
@@ -548,11 +678,18 @@ class AppController:
         finally:
             self._is_quitting = True
             self._stop_event.set()
+            self.mic_monitor.stop()
             if self.tray is not None:
                 self.tray.stop()
 
 
 def main() -> None:
+    if "--apply-usb-power-fix" in sys.argv[1:]:
+        idx = sys.argv.index("--apply-usb-power-fix")
+        if idx + 1 < len(sys.argv):
+            sys.exit(run_elevated_power_fix_cli(sys.argv[idx + 1]))
+        sys.exit(1)
+
     self_test = "--self-test" in sys.argv[1:]
     guard = SingleInstanceGuard()
     if guard.already_running and not self_test:
