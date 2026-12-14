@@ -35,6 +35,7 @@ public:
 
     bool ensure_registered();
     bool poke_and_wait_for_hid(double wait_sec = 3.5);
+    void release_active_gip();
     GipDiagnostics get_diagnostics();
 
 private:
@@ -46,7 +47,6 @@ private:
     bool init_thread_winrt();
     bool has_hid_target() const;
     void log_line(const std::string& msg);
-    void release_active_gip();
     HRESULT send_switch_once(void* gip_ptr, const char* tag);
     void notify_reconnected();
 

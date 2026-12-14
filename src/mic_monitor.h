@@ -91,7 +91,7 @@ public:
     void stop();
     MicMonitorStatus set_enabled(bool enabled);
     void set_headset_online(bool online);
-    void pause_for_reset(double seconds = 5.0);
+    void pause_for_reset(double seconds = 5.0, DWORD wait_closed_ms = 2000);
     MicMonitorStatus get_status();
 
 private:
@@ -113,6 +113,7 @@ private:
     CRITICAL_SECTION lock_;
     HANDLE stop_event_ = nullptr;
     HANDLE wake_event_ = nullptr;
+    HANDLE capture_idle_event_ = nullptr;
     HANDLE thread_ = nullptr;
 
     bool enabled_ = false;

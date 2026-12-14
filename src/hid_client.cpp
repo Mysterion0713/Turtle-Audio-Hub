@@ -365,9 +365,11 @@ std::wstring TurtleHidClient::now_time_str() {
 }
 
 void TurtleHidClient::reset_connection() {
+    EnterCriticalSection(&io_lock_);
     cached_pid_ = 0;
     cached_dongle_fw_.clear();
     cached_headset_fw_.clear();
+    LeaveCriticalSection(&io_lock_);
 }
 
 bool TurtleHidClient::is_path_openable(const std::wstring& path) {

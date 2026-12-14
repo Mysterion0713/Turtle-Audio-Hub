@@ -184,6 +184,10 @@ void test_mic_clipping_and_usb_tools() {
         L"HID\\VID_10F5&PID_004B&MI_03\\8&12345&0&0000",
     };
     EXPECT_TRUE(!tah::select_parent_dongle_instance_id(only_children).has_value());
+    EXPECT_TRUE(tah::is_valid_parent_dongle_id(L"USB\\VID_10F5&PID_004C\\0000000000000000"));
+    EXPECT_TRUE(tah::is_valid_parent_dongle_id(L"USB\\VID_10F5&PID_004B\\ABCDEF"));
+    EXPECT_TRUE(!tah::is_valid_parent_dongle_id(L"USB\\VID_10F5&PID_004C&MI_03\\7&12345&0&0000"));
+    EXPECT_TRUE(!tah::is_valid_parent_dongle_id(L"USB\\VID_046D&PID_C539\\5&11111&0&1"));
 }
 
 void test_tray_notifier_and_icon() {

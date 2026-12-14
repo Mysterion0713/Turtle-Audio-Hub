@@ -150,12 +150,14 @@ MicClippingMonitor::MicClippingMonitor(
     InitializeCriticalSection(&lock_);
     stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    capture_idle_event_ = CreateEventW(nullptr, TRUE, TRUE, nullptr);
 }
 
 MicClippingMonitor::~MicClippingMonitor() {
     stop();
     if (stop_event_) CloseHandle(stop_event_);
     if (wake_event_) CloseHandle(wake_event_);
+    if (capture_idle_event_) CloseHandle(capture_idle_event_);
     DeleteCriticalSection(&lock_);
 }
 
@@ -231,7 +233,7 @@ void MicClippingMonitor::set_headset_online(bool online) {
     }
 }
 
-void MicClippingMonitor::pause_for_reset(double seconds) {
+void MicClippingMonitor::pause_for_reset(double seconds, DWORD wait_closed_ms) {
     double target = monotonic_sec() + std::max(0.5, seconds);
     EnterCriticalSection(&lock_);
     if (target > pause_until_sec_) {
@@ -241,6 +243,9 @@ void MicClippingMonitor::pause_for_reset(double seconds) {
     LeaveCriticalSection(&lock_);
     SetEvent(wake_event_);
     set_state(MicMonitorState::Reconnecting);
+    if (wait_closed_ms > 0 && capture_idle_event_) {
+        WaitForSingleObject(capture_idle_event_, wait_closed_ms);
+    }
 }
 
 MicMonitorStatus MicClippingMonitor::get_status() {
@@ -370,6 +375,16 @@ void MicClippingMonitor::run_loop() {
 }
 
 bool MicClippingMonitor::capture_session(UINT dev_id, const std::wstring& dev_name) {
+    if (capture_idle_event_) {
+        ResetEvent(capture_idle_event_);
+    }
+    struct IdleGuard {
+        HANDLE ev;
+        ~IdleGuard() {
+            if (ev) SetEvent(ev);
+        }
+    } idle_guard{capture_idle_event_};
+
     HANDLE h_wave_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!h_wave_event) {
         return true;

@@ -13,6 +13,7 @@ struct UsbActionResult {
     int registry_updated = 0;
     int registry_failed = 0;
     std::wstring instance_id;
+    std::wstring method;
     std::wstring message;
 };
 
@@ -27,14 +28,27 @@ bool is_admin();
 std::optional<std::wstring> select_parent_dongle_instance_id(
     const std::vector<std::wstring>& device_ids);
 
+// Validate that an instance ID is a safe parent composite VID_10F5 dongle node.
+bool is_valid_parent_dongle_id(const std::wstring& instance_id);
+
 // Enumerate present USB device instance IDs via cfgmgr32.dll.
 std::vector<std::wstring> list_present_usb_device_ids();
 
 // Find the active parent composite USB dongle instance ID.
 std::optional<std::wstring> find_parent_dongle_instance_id();
 
-// Restart parent composite USB dongle node via pnputil.exe /restart-device (UAC on click).
-UsbActionResult restart_dongle();
+// Execute multi-stage dongle reset directly in an elevated process:
+// 1) pnputil /disable-device -> 1200ms -> /enable-device
+// 2) SetupAPI DIF_PROPERTYCHANGE (DICS_DISABLE/ENABLE or DICS_PROPCHANGE)
+// 3) Hardware fallback: IOCTL_USB_HUB_CYCLE_PORT on the parent USB Hub
+UsbActionResult restart_dongle_in_process(const std::wstring& instance_id);
+
+// Restart parent composite USB dongle node (elevating self via --restart-dongle on click if needed).
+UsbActionResult restart_dongle(const std::wstring& app_data_dir);
+
+// Headless elevated helper entrypoint invoked via --restart-dongle "<InstanceId>" ["<result_path>"].
+int run_elevated_restart_dongle_cli(
+    const std::wstring& instance_id, const std::wstring& result_path = L"");
 
 // Apply powercfg USB Selective Suspend=0 (AC/DC) + VID_10F5 registry keys directly.
 UsbActionResult apply_usb_power_fix_in_process();

@@ -3,11 +3,13 @@
 
 #include <windows.h>
 #include <cfgmgr32.h>
+#include <setupapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <cwctype>
 
 namespace tah {
@@ -16,6 +18,22 @@ namespace {
 
 constexpr wchar_t kUsbSubgroupGuid[] = L"2a737441-1930-4402-8d77-b2bebba308a3";
 constexpr wchar_t kUsbSelectiveSuspendGuid[] = L"48e6b7a6-50f5-4782-a5d4-53bb8f07e226";
+
+// GUID_DEVINTERFACE_USB_HUB = {f18a0e88-c30c-11d0-8815-00a0c906bed8}
+constexpr GUID kGuidDevInterfaceUsbHub = {
+    0xF18A0E88, 0xC30C, 0x11D0, {0x88, 0x15, 0x00, 0xA0, 0xC9, 0x06, 0xBE, 0xD8}};
+
+// CTL_CODE(FILE_DEVICE_USB (0x22), USB_HUB_CYCLE_PORT (273), METHOD_BUFFERED (0), FILE_ANY_ACCESS (0))
+constexpr DWORD kIoctlUsbHubCyclePort = 0x00220444;
+
+constexpr DWORD kDisableEnablePauseMs = 1200;
+
+#pragma pack(push, 1)
+struct UsbCyclePortParams {
+    ULONG ConnectionIndex;
+    ULONG StatusReturned;
+};
+#pragma pack(pop)
 
 struct ExecWaitResult {
     bool ok = false;
@@ -102,6 +120,234 @@ ExecWaitResult shell_execute_wait(
     }
 
     return {exit_code == 0, static_cast<int>(exit_code), L"ok"};
+}
+
+bool is_pnputil_ok(const ExecWaitResult& exec) {
+    return exec.ok || exec.exit_code == 0 || exec.exit_code == 3010;
+}
+
+bool setupapi_change_state(const std::wstring& instance_id, DWORD state_change, DWORD& err_out) {
+    err_out = 0;
+    HDEVINFO hdev = SetupDiCreateDeviceInfoList(nullptr, nullptr);
+    if (hdev == INVALID_HANDLE_VALUE) {
+        err_out = GetLastError();
+        return false;
+    }
+
+    SP_DEVINFO_DATA dev_data = {};
+    dev_data.cbSize = sizeof(dev_data);
+    if (!SetupDiOpenDeviceInfoW(hdev, instance_id.c_str(), nullptr, 0, &dev_data)) {
+        err_out = GetLastError();
+        SetupDiDestroyDeviceInfoList(hdev);
+        return false;
+    }
+
+    SP_PROPCHANGE_PARAMS params = {};
+    params.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
+    params.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
+    params.StateChange = state_change;
+    params.Scope = DICS_FLAG_GLOBAL;
+    params.HwProfile = 0;
+
+    bool ok = false;
+    if (SetupDiSetClassInstallParamsW(
+            hdev, &dev_data, &params.ClassInstallHeader, sizeof(params))) {
+        if (SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, hdev, &dev_data)) {
+            ok = true;
+        } else {
+            err_out = GetLastError();
+        }
+    } else {
+        err_out = GetLastError();
+    }
+
+    SetupDiDestroyDeviceInfoList(hdev);
+    return ok;
+}
+
+// Stage 1: Two-step pnputil /disable-device -> 1200ms -> /enable-device.
+bool try_pnputil_disable_enable(
+    const std::wstring& instance_id, std::wstring& diag_out) {
+    std::wstring pnputil_exe = get_system32_exe(L"pnputil.exe");
+    if (!file_exists_w(pnputil_exe)) {
+        diag_out = L"pnputil.exe не знайдено";
+        return false;
+    }
+
+    ExecWaitResult dis = shell_execute_wait(
+        pnputil_exe, L"/disable-device \"" + instance_id + L"\"", false, 15000);
+    if (!is_pnputil_ok(dis)) {
+        diag_out = L"pnputil disable код " + std::to_wstring(dis.exit_code);
+        return false;
+    }
+
+    Sleep(kDisableEnablePauseMs);
+
+    ExecWaitResult en = shell_execute_wait(
+        pnputil_exe, L"/enable-device \"" + instance_id + L"\"", false, 15000);
+    if (is_pnputil_ok(en)) {
+        return true;
+    }
+
+    // Safety net: never leave the dongle disabled if pnputil enable returned an error.
+    DEVINST devinst = 0;
+    std::wstring mutable_id = instance_id;
+    if (CM_Locate_DevNodeW(&devinst, &mutable_id[0], CM_LOCATE_DEVNODE_PHANTOM) == CR_SUCCESS ||
+        CM_Locate_DevNodeW(&devinst, &mutable_id[0], CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
+        if (CM_Enable_DevNode(devinst, 0) == CR_SUCCESS) {
+            return true;
+        }
+    }
+    DWORD dummy_err = 0;
+    if (setupapi_change_state(instance_id, DICS_ENABLE, dummy_err)) {
+        return true;
+    }
+
+    diag_out = L"pnputil enable код " + std::to_wstring(en.exit_code);
+    return false;
+}
+
+// Stage 2: SetupAPI DIF_PROPERTYCHANGE (DICS_DISABLE -> 1200ms -> DICS_ENABLE, or DICS_PROPCHANGE).
+bool try_setupapi_reset(
+    const std::wstring& instance_id, std::wstring& method_out, std::wstring& diag_out) {
+    DWORD err_dis = 0;
+    if (setupapi_change_state(instance_id, DICS_DISABLE, err_dis)) {
+        Sleep(kDisableEnablePauseMs);
+        DWORD err_en = 0;
+        if (setupapi_change_state(instance_id, DICS_ENABLE, err_en)) {
+            method_out = L"setupapi_disable_enable";
+            return true;
+        }
+        // Safety fallback via CM_Enable_DevNode
+        DEVINST devinst = 0;
+        std::wstring mutable_id = instance_id;
+        if (CM_Locate_DevNodeW(&devinst, &mutable_id[0], CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS &&
+            CM_Enable_DevNode(devinst, 0) == CR_SUCCESS) {
+            method_out = L"setupapi_disable_cm_enable";
+            return true;
+        }
+        diag_out = L"SetupAPI enable код " + std::to_wstring(err_en);
+        return false;
+    }
+
+    DWORD err_prop = 0;
+    if (setupapi_change_state(instance_id, DICS_PROPCHANGE, err_prop)) {
+        Sleep(800);
+        method_out = L"setupapi_propchange";
+        return true;
+    }
+
+    diag_out = L"SetupAPI disable=" + std::to_wstring(err_dis) +
+               L", propchange=" + std::to_wstring(err_prop);
+    return false;
+}
+
+// Stage 3: Hardware-level USB port power/enumeration cycle via IOCTL_USB_HUB_CYCLE_PORT on parent hub.
+bool try_usb_hub_cycle_port(const std::wstring& instance_id, std::wstring& diag_out) {
+    DEVINST devinst = 0;
+    std::wstring mutable_id = instance_id;
+    CONFIGRET cr = CM_Locate_DevNodeW(&devinst, &mutable_id[0], CM_LOCATE_DEVNODE_NORMAL);
+    if (cr != CR_SUCCESS) {
+        diag_out = L"CyclePort: вузол не знайдено (CR=" + std::to_wstring(cr) + L")";
+        return false;
+    }
+
+    DWORD port_num = 0;
+    ULONG reg_type = 0;
+    ULONG port_size = sizeof(port_num);
+    cr = CM_Get_DevNode_Registry_PropertyW(
+        devinst, CM_DRP_ADDRESS, &reg_type, &port_num, &port_size, 0);
+    if (cr != CR_SUCCESS || port_num == 0) {
+        diag_out = L"CyclePort: не вдалося отримати номер USB-порту (CR=" +
+                   std::to_wstring(cr) + L")";
+        return false;
+    }
+
+    DEVINST parent_inst = 0;
+    cr = CM_Get_Parent(&parent_inst, devinst, 0);
+    if (cr != CR_SUCCESS) {
+        diag_out = L"CyclePort: не знайдено батьківський USB-хаб (CR=" +
+                   std::to_wstring(cr) + L")";
+        return false;
+    }
+
+    wchar_t parent_id[MAX_DEVICE_ID_LEN] = {};
+    cr = CM_Get_Device_IDW(parent_inst, parent_id, MAX_DEVICE_ID_LEN, 0);
+    if (cr != CR_SUCCESS || parent_id[0] == L'\0') {
+        diag_out = L"CyclePort: не вдалося прочитати ID хаба (CR=" +
+                   std::to_wstring(cr) + L")";
+        return false;
+    }
+
+    GUID hub_guid = kGuidDevInterfaceUsbHub;
+    ULONG iface_len = 0;
+    cr = CM_Get_Device_Interface_List_SizeW(
+        &iface_len, &hub_guid, parent_id, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+    if (cr != CR_SUCCESS || iface_len <= 1) {
+        diag_out = L"CyclePort: інтерфейс USB-хаба недоступний (CR=" +
+                   std::to_wstring(cr) + L")";
+        return false;
+    }
+
+    std::vector<wchar_t> iface_buf(iface_len, L'\0');
+    cr = CM_Get_Device_Interface_ListW(
+        &hub_guid, parent_id, iface_buf.data(), iface_len, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+    if (cr != CR_SUCCESS || iface_buf[0] == L'\0') {
+        diag_out = L"CyclePort: не вдалося отримати шлях хаба (CR=" +
+                   std::to_wstring(cr) + L")";
+        return false;
+    }
+
+    HANDLE h_hub = CreateFileW(
+        iface_buf.data(),
+        GENERIC_WRITE | GENERIC_READ,
+        FILE_SHARE_WRITE | FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr);
+    if (h_hub == INVALID_HANDLE_VALUE) {
+        h_hub = CreateFileW(
+            iface_buf.data(),
+            GENERIC_WRITE,
+            FILE_SHARE_WRITE | FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr);
+    }
+    if (h_hub == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        diag_out = L"CyclePort: CreateFileW хаба помилка " + std::to_wstring(err);
+        return false;
+    }
+
+    UsbCyclePortParams params = {};
+    params.ConnectionIndex = port_num;
+    params.StatusReturned = 0;
+    DWORD bytes_ret = 0;
+
+    BOOL io_ok = DeviceIoControl(
+        h_hub,
+        kIoctlUsbHubCyclePort,
+        &params,
+        sizeof(params),
+        &params,
+        sizeof(params),
+        &bytes_ret,
+        nullptr);
+    DWORD io_err = io_ok ? 0 : GetLastError();
+    CloseHandle(h_hub);
+
+    if (!io_ok) {
+        diag_out = L"CyclePort: DeviceIoControl порт #" + std::to_wstring(port_num) +
+                   L" помилка " + std::to_wstring(io_err);
+        return false;
+    }
+
+    // Give Windows a brief moment to complete USB port re-enumeration.
+    Sleep(1000);
+    return true;
 }
 
 void disable_vid_10f5_registry_power_management(
@@ -222,6 +468,10 @@ bool is_admin() {
     return IsUserAnAdmin() != FALSE;
 }
 
+bool is_valid_parent_dongle_id(const std::wstring& instance_id) {
+    return select_parent_dongle_instance_id({instance_id}).has_value();
+}
+
 std::optional<std::wstring> select_parent_dongle_instance_id(
     const std::vector<std::wstring>& device_ids) {
     struct Candidate {
@@ -300,7 +550,49 @@ std::optional<std::wstring> find_parent_dongle_instance_id() {
     return select_parent_dongle_instance_id(list_present_usb_device_ids());
 }
 
-UsbActionResult restart_dongle() {
+UsbActionResult restart_dongle_in_process(const std::wstring& instance_id) {
+    UsbActionResult res;
+    res.instance_id = trim_ws(instance_id);
+
+    if (!is_valid_parent_dongle_id(res.instance_id)) {
+        res.message = L"Некоректний USB Instance ID (дозволено лише батьківський вузол VID_10F5&PID_004C/004B).";
+        return res;
+    }
+
+    // Stage 1: pnputil /disable-device -> 1200ms -> /enable-device
+    std::wstring diag_pnp;
+    if (try_pnputil_disable_enable(res.instance_id, diag_pnp)) {
+        res.ok = true;
+        res.method = L"pnputil_disable_enable";
+        res.message = kRestartSuccessHint;
+        return res;
+    }
+
+    // Stage 2: SetupAPI DIF_PROPERTYCHANGE (DICS_DISABLE/ENABLE or DICS_PROPCHANGE)
+    std::wstring setup_method;
+    std::wstring diag_setup;
+    if (try_setupapi_reset(res.instance_id, setup_method, diag_setup)) {
+        res.ok = true;
+        res.method = setup_method;
+        res.message = kRestartSuccessHint;
+        return res;
+    }
+
+    // Stage 3: Physical USB port cycle via IOCTL_USB_HUB_CYCLE_PORT on parent USB Hub
+    std::wstring diag_cycle;
+    if (try_usb_hub_cycle_port(res.instance_id, diag_cycle)) {
+        res.ok = true;
+        res.method = L"usb_hub_cycle_port";
+        res.message = kRestartSuccessHint;
+        return res;
+    }
+
+    res.message = L"Не вдалося перезапустити донгл (" + diag_pnp + L"; " +
+                  diag_setup + L"; " + diag_cycle + L").";
+    return res;
+}
+
+UsbActionResult restart_dongle(const std::wstring& app_data_dir) {
     UsbActionResult res;
     auto instance = find_parent_dongle_instance_id();
     if (!instance.has_value()) {
@@ -309,30 +601,97 @@ UsbActionResult restart_dongle() {
     }
     res.instance_id = *instance;
 
-    std::wstring pnputil_exe = get_system32_exe(L"pnputil.exe");
-    if (!file_exists_w(pnputil_exe)) {
-        res.message = L"Системну утиліту pnputil.exe не знайдено.";
-        return res;
+    if (is_admin()) {
+        return restart_dongle_in_process(*instance);
     }
 
-    std::wstring params = L"/restart-device \"" + *instance + L"\"";
-    ExecWaitResult exec = shell_execute_wait(pnputil_exe, params, !is_admin(), 25000);
+    CreateDirectoryW(app_data_dir.c_str(), nullptr);
+    wchar_t result_file[MAX_PATH * 2] = {};
+    swprintf(
+        result_file,
+        sizeof(result_file) / sizeof(result_file[0]),
+        L"%ls\\usb_restart_%lu_%llu.ini",
+        app_data_dir.c_str(),
+        GetCurrentProcessId(),
+        static_cast<unsigned long long>(GetTickCount64()));
+    std::wstring result_path(result_file);
 
+    wchar_t self_exe[MAX_PATH * 2] = {};
+    GetModuleFileNameW(nullptr, self_exe, static_cast<DWORD>(sizeof(self_exe) / sizeof(self_exe[0])));
+    std::wstring params = L"--restart-dongle \"" + *instance + L"\" \"" + result_path + L"\"";
+
+    ExecWaitResult exec = shell_execute_wait(self_exe, params, true, 35000);
     if (exec.status == L"cancelled" || exec.exit_code == static_cast<int>(ERROR_CANCELLED)) {
         res.cancelled = true;
         res.message = L"Перезапуск донгла скасовано (потрібне підтвердження UAC).";
+        DeleteFileW(result_path.c_str());
         return res;
     }
 
-    if (exec.ok || exec.exit_code == 0 || exec.exit_code == 3010) {
-        res.ok = true;
-        res.message = kRestartSuccessHint;
-        return res;
+    if (file_exists_w(result_path)) {
+        res.ok = GetPrivateProfileIntW(L"Result", L"Ok", 0, result_path.c_str()) != 0;
+        wchar_t method_buf[128] = {};
+        GetPrivateProfileStringW(
+            L"Result", L"Method", L"", method_buf,
+            static_cast<DWORD>(sizeof(method_buf) / sizeof(method_buf[0])), result_path.c_str());
+        res.method = method_buf;
+
+        wchar_t msg_buf[1024] = {};
+        GetPrivateProfileStringW(
+            L"Result", L"Message", L"", msg_buf,
+            static_cast<DWORD>(sizeof(msg_buf) / sizeof(msg_buf[0])), result_path.c_str());
+        res.message = msg_buf;
+        DeleteFileW(result_path.c_str());
+        if (!res.message.empty()) {
+            return res;
+        }
     }
 
-    res.message = L"Не вдалося перезапустити донгл (код pnputil: " +
-                  std::to_wstring(exec.exit_code) + L").";
+    res.ok = exec.ok;
+    res.message = exec.ok
+        ? kRestartSuccessHint
+        : (L"Не вдалося перезапустити донгл (код: " + std::to_wstring(exec.exit_code) + L").");
     return res;
+}
+
+int run_elevated_restart_dongle_cli(
+    const std::wstring& instance_id, const std::wstring& result_path) {
+    std::wstring target = trim_ws(instance_id);
+    if (target.empty()) {
+        auto found = find_parent_dongle_instance_id();
+        if (found.has_value()) {
+            target = *found;
+        }
+    }
+
+    UsbActionResult report = restart_dongle_in_process(target);
+
+    if (!result_path.empty()) {
+        size_t slash = result_path.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            CreateDirectoryW(result_path.substr(0, slash).c_str(), nullptr);
+        }
+        WritePrivateProfileStringW(L"Result", L"Ok", report.ok ? L"1" : L"0", result_path.c_str());
+        WritePrivateProfileStringW(L"Result", L"Method", report.method.c_str(), result_path.c_str());
+        WritePrivateProfileStringW(L"Result", L"InstanceId", report.instance_id.c_str(), result_path.c_str());
+        WritePrivateProfileStringW(L"Result", L"Message", report.message.c_str(), result_path.c_str());
+    }
+
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (h_out && h_out != INVALID_HANDLE_VALUE) {
+            std::string line =
+                "ok=" + std::string(report.ok ? "true" : "false") +
+                " method=" + wide_to_utf8(report.method) +
+                " instance_id=" + wide_to_utf8(report.instance_id) +
+                " message=" + wide_to_utf8(report.message) + "\r\n";
+            DWORD written = 0;
+            WriteFile(h_out, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+        }
+        FreeConsole();
+    }
+
+    return report.ok ? 0 : 2;
 }
 
 UsbActionResult apply_usb_power_fix_in_process() {
@@ -422,7 +781,8 @@ UsbActionResult disable_usb_power_saving(const std::wstring& app_data_dir) {
             static_cast<int>(GetPrivateProfileIntW(L"Result", L"RegistryFailed", 0, result_path.c_str()));
         wchar_t msg_buf[1024] = {};
         GetPrivateProfileStringW(
-            L"Result", L"Message", L"", msg_buf, static_cast<DWORD>(sizeof(msg_buf) / sizeof(msg_buf[0])), result_path.c_str());
+            L"Result", L"Message", L"", msg_buf,
+            static_cast<DWORD>(sizeof(msg_buf) / sizeof(msg_buf[0])), result_path.c_str());
         res.message = msg_buf;
         DeleteFileW(result_path.c_str());
         if (!res.message.empty()) {

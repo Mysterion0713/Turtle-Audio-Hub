@@ -803,16 +803,19 @@ private:
             0,
             [](LPVOID p) -> DWORD {
                 std::unique_ptr<RestartArg> a(static_cast<RestartArg*>(p));
-                a->app->mic_monitor_->pause_for_reset(6.0);
+                // Synchronously close waveIn, flush any active HID I/O, and drop cached GIP handles
+                // BEFORE invoking the elevated USB reset helper.
+                a->app->mic_monitor_->pause_for_reset(6.0, 2000);
                 a->app->hid_client_.reset_connection();
+                tah::AirohaGipUnlocker::instance().release_active_gip();
 
                 auto* done = new ActionCompletion();
                 done->is_restart = true;
                 done->from_tray = a->from_tray;
-                done->result = tah::restart_dongle();
+                done->result = tah::restart_dongle(a->app->app_data_dir_);
 
                 if (!done->result.ok) {
-                    a->app->mic_monitor_->pause_for_reset(0.5);
+                    a->app->mic_monitor_->pause_for_reset(0.5, 0);
                 } else {
                     HANDLE rth = CreateThread(
                         nullptr,
@@ -1543,6 +1546,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             if (i + 1 < argc) {
                 code = tah::run_elevated_power_fix_cli(argv[i + 1]);
             }
+            LocalFree(argv);
+            return code;
+        }
+        if (wcscmp(argv[i], L"--restart-dongle") == 0) {
+            std::wstring inst_id = (i + 1 < argc) ? argv[i + 1] : L"";
+            std::wstring res_path = (i + 2 < argc) ? argv[i + 2] : L"";
+            int code = tah::run_elevated_restart_dongle_cli(inst_id, res_path);
             LocalFree(argv);
             return code;
         }
